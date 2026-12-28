@@ -1,9 +1,14 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,7 +49,9 @@ import androidx.compose.material.icons.rounded.FilterVintage
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Opacity
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -78,6 +85,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -104,7 +112,10 @@ import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.data.model.safeParseColorInt
 import com.example.domain.TimelineEngine
+import com.example.engine.AudioPreviewSpec
+import com.example.engine.DanteChromaKeyEffect
 import com.example.engine.DantePreviewEngine
+import com.example.engine.OverlayVideoPreviewSpec
 import com.example.ui.DanteViewModel
 import com.example.ui.EditorTool
 import com.example.ui.theme.DanteBg
@@ -115,7 +126,9 @@ import com.example.ui.theme.DanteOnCyan
 import com.example.ui.theme.DanteSurface
 import com.example.ui.theme.DanteSurfaceAlt
 import com.example.ui.theme.DanteText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -182,6 +195,36 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
         if (uris.isNotEmpty()) viewModel.addMediaToActiveProject(uris)
     }
 
+    val overlayMediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addOverlayMediaToActiveProject(uris)
+    }
+
+    val overlayDocPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addOverlayMediaToActiveProject(uris)
+    }
+
+    val audioNewTrackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addAudioToNewTrack(uris)
+    }
+
+    fun launchOverlayPicker() {
+        runCatching {
+            overlayMediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+        }.onFailure {
+            runCatching {
+                overlayDocPicker.launch(arrayOf("video/*", "image/*"))
+            }.onFailure {
+                viewModel.showToast("Tidak dapat membuka pemilih overlay.")
+            }
+        }
+    }
+
     val activeVideoClip = remember(state.tracks, state.clips, state.playheadUs) {
         TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
     }
@@ -193,35 +236,27 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
         state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
     } ?: false
 
-    // Active secondary audio clip (BGM / voice-over)
-    val activeAudioClip = remember(state.tracks, state.clips, state.playheadUs) {
-        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.AUDIO, state.playheadUs).firstOrNull()
+    // ALL active audio tracks (multi-track synchronized playback!)
+    val activeAudioClips = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.AUDIO, state.playheadUs)
     }
-    val activeAudioMedia = activeAudioClip?.mediaAssetId?.let { state.mediaById[it] }
-    val activeAudioStudio = remember(activeAudioClip?.studioJson) {
-        activeAudioClip?.let { TimelineEngine.parseStudio(it) } ?: StudioParams()
+    // ALL active PiP video/photo overlay clips
+    val activeOverlayClips = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.OVERLAY, state.playheadUs)
     }
-    val activeAudioTrackMuted = activeAudioClip?.let { clip ->
-        state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
-    } ?: false
 
-    // Live keyframe scale interpolation (applied via graphicsLayer to avoid GL rebuild churn during playback)
-    val hasScaleKeyframes = remember(state.keyframes, activeVideoClip?.id) {
-        activeVideoClip != null && state.keyframes.any { it.clipId == activeVideoClip.id && it.property == "scale" }
-    }
-    val keyframeScaleMultiplier = if (activeVideoClip != null && hasScaleKeyframes) {
-        val localUs = (state.playheadUs - activeVideoClip.startUs).coerceAtLeast(0L)
-        val kfScale = TimelineEngine.evaluateKeyframeProperty(
-            keyframes = state.keyframes,
-            clipId = activeVideoClip.id,
-            property = "scale",
-            localUs = localUs,
-            fallback = activeStudio.scaleX,
-        )
+    // Multi-property keyframe interpolation for main video/photo
+    val mainLocalUs = activeVideoClip?.let { (state.playheadUs - it.startUs).coerceAtLeast(0L) } ?: 0L
+    val keyframeScaleMultiplier = if (activeVideoClip != null) {
+        val kfScale = TimelineEngine.evaluateKeyframeProperty(state.keyframes, activeVideoClip.id, "scale", mainLocalUs, activeStudio.scaleX)
         (kfScale / activeStudio.scaleX.coerceAtLeast(0.1f)).coerceIn(0.2f, 4f)
-    } else {
-        1f
-    }
+    } else 1f
+    val keyframeRotationDelta = if (activeVideoClip != null) {
+        TimelineEngine.evaluateKeyframeProperty(state.keyframes, activeVideoClip.id, "rotation", mainLocalUs, activeStudio.rotation) - activeStudio.rotation
+    } else 0f
+    val keyframeOpacity = if (activeVideoClip != null) {
+        TimelineEngine.evaluateKeyframeProperty(state.keyframes, activeVideoClip.id, "opacity", mainLocalUs, activeVideoClip.opacity).coerceIn(0f, 1f)
+    } else 1f
 
     // Live transition preview state matching DanteTransitionEffect shader used in MP4 export
     val transitionVisual = remember(activeVideoClip?.id, state.clips, state.playheadUs) {
@@ -302,30 +337,54 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                 clip = activeVideoClip,
                 uriString = activeMedia?.uri,
                 sourceSeekUs = sourceSeek,
+                playheadUs = state.playheadUs,
                 isPlaying = state.isPlaying,
                 trackMuted = activeTrackMuted,
                 studio = activeStudio,
             )
         } else {
-            previewEngine.bindClip(null, null, 0L, false, false, StudioParams())
+            previewEngine.bindClip(null, null, 0L, 0L, false, false, StudioParams())
         }
     }
 
-    // Bind active secondary audio clip (BGM / voice-over) to synchronized audio-only ExoPlayer
-    LaunchedEffect(activeAudioClip?.id, activeAudioClip?.studioJson, activeAudioClip?.volume, activeAudioClip?.speed, activeAudioTrackMuted, state.isPlaying, state.playheadUs / 50_000L) {
-        if (activeAudioClip != null && activeAudioMedia != null) {
-            val sourceSeek = TimelineEngine.sourceTimeUs(activeAudioClip, state.playheadUs)
-            previewEngine.bindAudioClip(
-                clip = activeAudioClip,
-                uriString = activeAudioMedia.uri,
-                sourceSeekUs = sourceSeek,
-                isPlaying = state.isPlaying,
-                trackMuted = activeAudioTrackMuted,
-                studio = activeAudioStudio,
+    // Bind ALL active audio tracks simultaneously (up to 6 synchronized tracks!)
+    val audioBindKey = remember(activeAudioClips, state.tracks, state.isPlaying, state.playheadUs / 50_000L) {
+        activeAudioClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}" } + "|${state.isPlaying}|${state.playheadUs / 50_000L}"
+    }
+    LaunchedEffect(audioBindKey) {
+        val specs = activeAudioClips.mapNotNull { clip ->
+            val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: return@mapNotNull null
+            val muted = state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+            AudioPreviewSpec(
+                trackId = clip.trackId,
+                clip = clip,
+                uriString = asset.uri,
+                sourceSeekUs = TimelineEngine.sourceTimeUs(clip, state.playheadUs),
+                trackMuted = muted,
+                studio = TimelineEngine.parseStudio(clip),
             )
-        } else {
-            previewEngine.bindAudioClip(null, null, 0L, false, false, StudioParams())
         }
+        previewEngine.bindAudioClips(specs, state.playheadUs, state.isPlaying)
+    }
+
+    // Bind ALL active video overlay (PiP) clips with live Chroma Key!
+    val overlayBindKey = remember(activeOverlayClips, state.tracks, state.isPlaying, state.playheadUs / 50_000L) {
+        activeOverlayClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}|${it.opacity}" } + "|${state.isPlaying}|${state.playheadUs / 50_000L}"
+    }
+    LaunchedEffect(overlayBindKey) {
+        val specs = activeOverlayClips.mapNotNull { clip ->
+            val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: return@mapNotNull null
+            if (MediaKind.fromName(asset.kind) != MediaKind.VIDEO) return@mapNotNull null
+            val muted = state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+            OverlayVideoPreviewSpec(
+                clip = clip,
+                uriString = asset.uri,
+                sourceSeekUs = TimelineEngine.sourceTimeUs(clip, state.playheadUs),
+                trackMuted = muted,
+                studio = TimelineEngine.parseStudio(clip),
+            )
+        }
+        previewEngine.bindOverlayVideoClips(specs, state.playheadUs, state.isPlaying)
     }
 
     // SINGLE master-clock poll loop during playback (replaces conflicting JS setInterval!)
@@ -472,8 +531,9 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     scaleX = keyframeScaleMultiplier * transitionVisual.zoom
                                     scaleY = keyframeScaleMultiplier * transitionVisual.zoom
                                     translationX = transitionVisual.shiftFractionX * canvasW
+                                    rotationZ = keyframeRotationDelta
                                 }
-                                .alpha((activeVideoClip?.opacity ?: 1f) * transitionVisual.alpha),
+                                .alpha(keyframeOpacity * transitionVisual.alpha),
                         )
                     } else if (activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.IMAGE) {
                         val colorFilter = remember(activeStudio.brightness, activeStudio.contrast, activeStudio.saturation) {
@@ -504,9 +564,9 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     scaleX = imgScaleX
                                     scaleY = imgScaleY
                                     translationX = transitionVisual.shiftFractionX * canvasW
-                                    rotationZ = activeStudio.rotation
+                                    rotationZ = activeStudio.rotation + keyframeRotationDelta
                                 }
-                                .alpha((activeVideoClip?.opacity ?: 1f) * transitionVisual.alpha),
+                                .alpha(keyframeOpacity * transitionVisual.alpha),
                         )
                     } else {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -521,6 +581,113 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                 .fillMaxSize()
                                 .background(Color.White.copy(alpha = transitionVisual.flash.coerceIn(0f, 1f))),
                         )
+                    }
+
+                    // Active Video & Photo PiP Overlays with live Chroma Key + multi-property keyframes!
+                    activeOverlayClips.forEach { ovClip ->
+                        val ovAsset = ovClip.mediaAssetId?.let { state.mediaById[it] } ?: return@forEach
+                        val os = TimelineEngine.parseStudio(ovClip)
+                        val ovLocalUs = (state.playheadUs - ovClip.startUs).coerceAtLeast(0L)
+                        val ovPosX = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posX", ovLocalUs, os.posX)
+                        val ovPosY = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posY", ovLocalUs, os.posY)
+                        val ovScale = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "scale", ovLocalUs, os.scaleX)
+                        val ovRot = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "rotation", ovLocalUs, os.rotation)
+                        val ovAlpha = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "opacity", ovLocalUs, ovClip.opacity).coerceIn(0f, 1f)
+                        val isSelected = ovClip.id == state.selectedClipId
+                        val boxW = (canvasW * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
+                        val boxH = (canvasH * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
+                        val offsetX = (ovPosX * canvasW - boxW / 2f).roundToInt()
+                        val offsetY = (ovPosY * canvasH - boxH / 2f).roundToInt()
+                        val isOvVideo = MediaKind.fromName(ovAsset.kind) == MediaKind.VIDEO
+
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(offsetX, offsetY) }
+                                .size(
+                                    width = with(androidx.compose.ui.platform.LocalDensity.current) { boxW.toDp() },
+                                    height = with(androidx.compose.ui.platform.LocalDensity.current) { boxH.toDp() },
+                                )
+                                .graphicsLayer {
+                                    rotationZ = ovRot
+                                    scaleX = if (os.flipH) -1f else 1f
+                                    scaleY = if (os.flipV) -1f else 1f
+                                }
+                                .alpha(ovAlpha)
+                                .border(
+                                    width = if (isSelected) 2.dp else 0.dp,
+                                    color = if (isSelected) DanteCyan else Color.Transparent,
+                                    shape = RoundedCornerShape(4.dp),
+                                )
+                                .pointerInput(ovClip.id) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        val nextX = (os.posX + drag.x / canvasW).coerceIn(0.05f, 0.95f)
+                                        val nextY = (os.posY + drag.y / canvasH).coerceIn(0.05f, 0.95f)
+                                        viewModel.moveOverlayClip(ovClip.id, nextX, nextY)
+                                    }
+                                }
+                                .clickable { viewModel.selectClip(ovClip.id) },
+                        ) {
+                            if (isOvVideo) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        TextureView(ctx).apply {
+                                            isOpaque = false
+                                            previewEngine.attachOverlayTexture(ovClip.id, this)
+                                        }
+                                    },
+                                    update = { tv ->
+                                        tv.isOpaque = false
+                                        previewEngine.attachOverlayTexture(ovClip.id, tv)
+                                    },
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else if (os.chromaEnabled) {
+                                var keyedBitmap by remember { mutableStateOf<Bitmap?>(null) }
+                                val chromaKeySig = "${ovAsset.uri}|${os.chromaColorHex}|${os.chromaSimilarity}|${os.chromaSmoothness}|${os.chromaSpill}"
+                                LaunchedEffect(chromaKeySig) {
+                                    keyedBitmap = withContext(Dispatchers.Default) {
+                                        runCatching {
+                                            context.contentResolver.openInputStream(Uri.parse(ovAsset.uri))?.use { stream ->
+                                                val raw = BitmapFactory.decodeStream(stream) ?: return@use null
+                                                val result = DanteChromaKeyEffect.applyToBitmap(
+                                                    src = raw,
+                                                    keyColorHex = os.chromaColorHex,
+                                                    similarity = os.chromaSimilarity,
+                                                    smoothness = os.chromaSmoothness,
+                                                    spill = os.chromaSpill,
+                                                )
+                                                if (raw !== result && !raw.isRecycled) raw.recycle()
+                                                result
+                                            }
+                                        }.getOrNull()
+                                    }
+                                }
+                                val bmp = keyedBitmap
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = ovClip.name,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    AsyncImage(
+                                        model = ovAsset.uri,
+                                        contentDescription = ovClip.name,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            } else {
+                                AsyncImage(
+                                    model = ovAsset.uri,
+                                    contentDescription = ovClip.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
 
                     // Draggable Text Overlays
@@ -678,6 +845,12 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             onTrimEndDelta = { delta ->
                                 state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, false, c.startUs + c.durationUs + delta) }
                             },
+                            onAddOverlayMedia = ::launchOverlayPicker,
+                            onUpdateSpeedCurve = viewModel::updateSpeedCurve,
+                            onAddKeyframeProp = viewModel::addKeyframeAtPlayhead,
+                            onAddAllKeyframes = viewModel::addAllKeyframesAtPlayhead,
+                            onDeleteKeyframe = viewModel::deleteKeyframe,
+                            onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
                             onStartExport = viewModel::startExport,
                             onCancelExport = viewModel::cancelExport,
                             onResetExport = viewModel::resetExportState,
@@ -711,6 +884,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     }
                                 }
                             },
+                            onAddOverlay = ::launchOverlayPicker,
                             onAddFile = {
                                 runCatching {
                                     documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
@@ -721,7 +895,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             onAddText = { viewModel.setActiveTool(EditorTool.TEXT) },
                             onAddAudioTrack = {
                                 runCatching {
-                                    documentPicker.launch(arrayOf("audio/*"))
+                                    audioTrackLauncherFallback(audioNewTrackPicker::launch)
                                 }.onFailure {
                                     viewModel.addTrack(TrackKind.AUDIO)
                                 }
@@ -745,6 +919,9 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                 val dockItems = remember {
                     listOf(
                         DockItem("Bagi", Icons.Rounded.ContentCut) { viewModel.splitSelectedClip() },
+                        DockItem("Overlay", Icons.Rounded.Layers) { launchOverlayPicker() },
+                        DockItem("Chroma", Icons.Rounded.AutoFixHigh) { viewModel.setActiveTool(EditorTool.CHROMA) },
+                        DockItem("Keyframe", Icons.Rounded.Diamond) { viewModel.setActiveTool(EditorTool.KEYFRAME) },
                         DockItem("Pangkas", Icons.Rounded.Tune) { viewModel.setActiveTool(EditorTool.TRIM) },
                         DockItem("Speed", Icons.Rounded.Speed) { viewModel.setActiveTool(EditorTool.SPEED) },
                         DockItem("Audio", Icons.Rounded.GraphicEq) { viewModel.setActiveTool(EditorTool.AUDIO) },
@@ -805,3 +982,7 @@ private data class TransitionVisual(
     val shiftFractionX: Float = 0f,
     val zoom: Float = 1f,
 )
+
+private fun audioTrackLauncherFallback(launch: (Array<String>) -> Unit) {
+    launch(arrayOf("audio/*"))
+}

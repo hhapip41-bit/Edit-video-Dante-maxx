@@ -7,11 +7,13 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.media.MediaCodecInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
@@ -23,6 +25,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.AlphaScale
 import androidx.media3.effect.BitmapOverlay
@@ -34,6 +37,8 @@ import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.OverlaySettings
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
+import androidx.media3.effect.TextureOverlay
+import androidx.media3.effect.VideoCompositorSettings
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -48,15 +53,18 @@ import com.example.data.db.ClipEntity
 import com.example.data.db.KeyframeEntity
 import com.example.data.db.MediaAssetEntity
 import com.example.data.db.TrackEntity
+import com.example.data.model.ExportSpeedMode
 import com.example.data.model.MediaKind
 import com.example.data.model.StudioParams
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.data.model.safeParseColorInt
+import com.example.domain.TimelineEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.io.FileInputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -66,8 +74,19 @@ import kotlin.math.roundToLong
 
 sealed class ExportState {
     data object Idle : ExportState()
-    data class Running(val jobId: String, val progress: Float, val statusText: String) : ExportState()
-    data class Completed(val jobId: String, val outputPath: String, val galleryUri: String?) : ExportState()
+    data class Running(
+        val jobId: String,
+        val progress: Float,
+        val statusText: String,
+        val speedHint: String = "",
+    ) : ExportState()
+    data class Completed(
+        val jobId: String,
+        val outputPath: String,
+        val galleryUri: String?,
+        val elapsedSec: Float = 0f,
+        val usedTransmux: Boolean = false,
+    ) : ExportState()
     data class Cancelled(val jobId: String) : ExportState()
     data class Failed(val jobId: String, val error: String) : ExportState()
 }
@@ -79,6 +98,7 @@ data class ExportRequestSpec(
     val height: Int,
     val fps: Int,
     val videoBitrateBps: Int,
+    val speedMode: ExportSpeedMode = ExportSpeedMode.TURBO,
     val tracks: List<TrackEntity>,
     val clips: List<ClipEntity>,
     val keyframes: List<KeyframeEntity> = emptyList(),
@@ -87,15 +107,24 @@ data class ExportRequestSpec(
     val outputFile: File,
 )
 
+private data class BuiltOverlayTrack(
+    val inputId: Int,
+    val clips: List<ClipEntity>,
+)
+
+private data class BuiltCompositionResult(
+    val composition: Composition,
+    val canTransmux: Boolean,
+    val totalDurationUs: Long,
+)
+
 /**
- * Overlap-safe, speed-aware, keyframe-aware Media3 Transformer export engine.
- * Fixes all audited export bugs:
- * 1. Publishes MP4 to MediaStore off the Main Thread (prevents ANR), deletes incomplete rows on failure, and removes temp file after gallery save.
- * 2. Applies per-clip volumeScale and SonicAudioProcessor pitch shifting.
- * 3. Enforces requested export FPS for video clips via FrameDropEffect.
- * 4. Runs DanteTransitionEffect (transitions + scale keyframes) AFTER speed change so timings follow timeline duration.
- * 5. Renders text (with textBgHex pill & scaled textSizeSp) and stickers as pre-baked BitmapOverlays with zero per-frame allocation and full bitmap cleanup.
- * 6. Safely picks one primary video sequence + all unmuted audio sequences for Media3 1.5.1 stability.
+ * Multi-layer, Chroma-Key, Keyframe, Speed-Ramp & Hardware-Turbo Media3 Transformer export engine.
+ * - Real Picture-in-Picture compositing for video & photo overlay tracks via VideoCompositorSettings.
+ * - OpenGL ES 2.0 Chroma Key with spill suppression + alpha-preserving transitions.
+ * - Multi-property keyframes (scale, opacity, rotation, posX, posY).
+ * - Multi-point speed ramp via piecewise SpeedProvider.
+ * - Turbo hardware encoder scheduling, trim optimization, smart transmux fast-path & live ETA telemetry.
  */
 @UnstableApi
 object DanteExportEngine {
@@ -108,6 +137,7 @@ object DanteExportEngine {
     private var activeJobId: String? = null
     private var activeOutputFile: File? = null
     private var pollRunnable: Runnable? = null
+    private var exportStartElapsedMs: Long = 0L
     private val overlayBitmaps = mutableListOf<Bitmap>()
 
     fun startExport(context: Context, spec: ExportRequestSpec) {
@@ -115,36 +145,49 @@ object DanteExportEngine {
         val appContext = context.applicationContext
         activeJobId = spec.jobId
         activeOutputFile = spec.outputFile
+        exportStartElapsedMs = SystemClock.elapsedRealtime()
         spec.outputFile.parentFile?.mkdirs()
         if (spec.outputFile.exists()) spec.outputFile.delete()
 
-        _state.value = ExportState.Running(spec.jobId, 0f, "Menyiapkan komposisi video…")
+        _state.value = ExportState.Running(
+            jobId = spec.jobId,
+            progress = 0f,
+            statusText = "Menyiapkan komposisi (${spec.speedMode.labelId})…",
+        )
 
         mainHandler.post {
             try {
                 recycleOverlayBitmaps()
-                val composition = buildComposition(spec)
+                val built = buildComposition(spec)
+                val encoderSettings = buildVideoEncoderSettings(spec)
                 val encoderFactory = DefaultEncoderFactory.Builder(appContext)
-                    .setRequestedVideoEncoderSettings(
-                        VideoEncoderSettings.Builder().setBitrate(spec.videoBitrateBps).build()
-                    )
+                    .setRequestedVideoEncoderSettings(encoderSettings)
+                    .setCodecPriority(0)
                     .setEnableFallback(true)
                     .build()
 
-                val transformer = Transformer.Builder(appContext)
+                val transformerBuilder = Transformer.Builder(appContext)
                     .setVideoMimeType(MimeTypes.VIDEO_H264)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .setEncoderFactory(encoderFactory)
+                    .experimentalSetTrimOptimizationEnabled(true)
+                    .experimentalSetMaxFramesInEncoder(
+                        when (spec.speedMode) {
+                            ExportSpeedMode.TURBO -> 4
+                            ExportSpeedMode.SEIMBANG -> 2
+                            ExportSpeedMode.TERBAIK -> 2
+                        }
+                    )
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             stopPolling()
                             activeTransformer = null
                             activeOutputFile = null
                             recycleOverlayBitmaps()
+                            val elapsedSec = ((SystemClock.elapsedRealtime() - exportStartElapsedMs) / 1000f).coerceAtLeast(0.1f)
                             _state.value = ExportState.Running(spec.jobId, 0.99f, "Menyimpan ke galeri…")
                             ioExecutor.execute {
                                 val galleryUri = publishToGallery(appContext, spec.outputFile, spec.projectName)
-                                // Remove internal temp copy once safely published to Movies/DanteCut
                                 if (galleryUri != null) {
                                     runCatching { spec.outputFile.delete() }
                                 }
@@ -153,6 +196,8 @@ object DanteExportEngine {
                                         jobId = spec.jobId,
                                         outputPath = spec.outputFile.absolutePath,
                                         galleryUri = galleryUri,
+                                        elapsedSec = elapsedSec,
+                                        usedTransmux = built.canTransmux,
                                     )
                                 }
                             }
@@ -174,11 +219,17 @@ object DanteExportEngine {
                             )
                         }
                     })
-                    .build()
 
+                val transformer = transformerBuilder.build()
                 activeTransformer = transformer
-                transformer.start(composition, spec.outputFile.absolutePath)
-                startPolling(appContext, transformer, spec.jobId)
+                transformer.start(built.composition, spec.outputFile.absolutePath)
+                startPolling(
+                    appContext = appContext,
+                    transformer = transformer,
+                    jobId = spec.jobId,
+                    totalDurationUs = built.totalDurationUs,
+                    modeLabel = if (built.canTransmux) "Transmux Kilat" else spec.speedMode.labelId,
+                )
             } catch (e: Exception) {
                 stopPolling()
                 activeTransformer = null
@@ -211,7 +262,40 @@ object DanteExportEngine {
         }
     }
 
-    private fun startPolling(appContext: Context, transformer: Transformer, jobId: String) {
+    private fun buildVideoEncoderSettings(spec: ExportRequestSpec): VideoEncoderSettings {
+        val targetFps = spec.fps.coerceIn(24, 60)
+        val builder = VideoEncoderSettings.Builder()
+            .setBitrate(spec.videoBitrateBps)
+            .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+
+        when (spec.speedMode) {
+            ExportSpeedMode.TURBO -> {
+                builder
+                    .setiFrameIntervalSeconds(3.0f)
+                    .setEncoderPerformanceParameters(max(targetFps, 120), 0)
+            }
+            ExportSpeedMode.SEIMBANG -> {
+                builder
+                    .setiFrameIntervalSeconds(2.0f)
+                    .setEncoderPerformanceParameters(targetFps, 0)
+            }
+            ExportSpeedMode.TERBAIK -> {
+                builder
+                    .setiFrameIntervalSeconds(1.0f)
+                    .setEncoderPerformanceParameters(targetFps, 1)
+                    .experimentalSetEnableHighQualityTargeting(true)
+            }
+        }
+        return builder.build()
+    }
+
+    private fun startPolling(
+        appContext: Context,
+        transformer: Transformer,
+        jobId: String,
+        totalDurationUs: Long,
+        modeLabel: String,
+    ) {
         stopPolling()
         val holder = ProgressHolder()
         var lastNotifiedPercent = -1
@@ -221,20 +305,29 @@ object DanteExportEngine {
                 if (res == Transformer.PROGRESS_STATE_AVAILABLE) {
                     val p = (holder.progress / 100f).coerceIn(0f, 1f)
                     val percent = (p * 100).toInt().coerceIn(0, 100)
+                    val elapsedSec = ((SystemClock.elapsedRealtime() - exportStartElapsedMs) / 1000f).coerceAtLeast(0.2f)
+                    val speedHint = if (p > 0.03f && totalDurationUs > 0L) {
+                        val renderedVideoSec = (totalDurationUs / 1_000_000f) * p
+                        val ratio = (renderedVideoSec / elapsedSec).coerceIn(0.1f, 99f)
+                        val etaSec = ((elapsedSec / p) - elapsedSec).coerceIn(0f, 3600f).toInt()
+                        String.format(Locale.US, "%s • %.1fx • sisa ~%ddtk", modeLabel, ratio, etaSec)
+                    } else {
+                        modeLabel
+                    }
                     val statusText = "Mengekspor video… $percent%"
-                    _state.value = ExportState.Running(jobId, p, statusText)
+                    _state.value = ExportState.Running(jobId, p, statusText, speedHint)
                     if (percent != lastNotifiedPercent) {
                         lastNotifiedPercent = percent
-                        DanteExportService.notifyProgress(appContext, percent, statusText)
+                        DanteExportService.notifyProgress(appContext, percent, "$statusText ($modeLabel)")
                     }
                 }
                 if (activeTransformer === transformer) {
-                    mainHandler.postDelayed(this, 300L)
+                    mainHandler.postDelayed(this, 250L)
                 }
             }
         }
         pollRunnable = runnable
-        mainHandler.postDelayed(runnable, 250L)
+        mainHandler.postDelayed(runnable, 200L)
     }
 
     private fun stopPolling() {
@@ -249,30 +342,79 @@ object DanteExportEngine {
         overlayBitmaps.clear()
     }
 
-    private fun buildComposition(spec: ExportRequestSpec): Composition {
+    private fun buildComposition(spec: ExportRequestSpec): BuiltCompositionResult {
         val sequences = mutableListOf<EditedMediaItemSequence>()
+        val overlayTrackMeta = mutableMapOf<Int, BuiltOverlayTrack>()
         val visibleTracks = spec.tracks.filter { !it.hidden }.sortedBy { it.sortIndex }
 
-        // Media3 1.5.1 Transformer reliably composites one primary video sequence + N audio sequences.
+        // 1. Primary video track sequence (inputId = 0)
         val primaryVideoTrack = visibleTracks.firstOrNull { track ->
             val kind = TrackKind.fromName(track.kind)
-            (kind == TrackKind.VIDEO || kind == TrackKind.OVERLAY) &&
+            kind == TrackKind.VIDEO && spec.clips.any { it.trackId == track.id && it.mediaAssetId != null }
+        } ?: visibleTracks.firstOrNull { track ->
+            TrackKind.fromName(track.kind) == TrackKind.OVERLAY &&
                 spec.clips.any { it.trackId == track.id && it.mediaAssetId != null }
         }
+
         var maxVideoEndUs: Long? = null
+        var anyVideoEffectsApplied = false
+        var anyAudioEffectsApplied = false
+        var primaryClipCount = 0
+
         if (primaryVideoTrack != null) {
-            val built = buildSequenceForTrack(primaryVideoTrack, spec, audioOnly = false, maxDurationUs = null)
+            val built = buildSequenceForTrack(
+                track = primaryVideoTrack,
+                spec = spec,
+                audioOnly = false,
+                isOverlayTrack = false,
+                maxDurationUs = null,
+            )
             if (built != null) {
-                sequences += built.first
-                maxVideoEndUs = built.second
+                sequences += built.sequence
+                maxVideoEndUs = built.endUs
+                anyVideoEffectsApplied = built.hasVideoEffects
+                anyAudioEffectsApplied = built.hasAudioEffects
+                primaryClipCount = built.clipCount
             }
         }
 
+        // 2. Real Picture-in-Picture video & photo overlay sequences (inputId = 1..N)
+        val pipTracks = visibleTracks.filter { track ->
+            track.id != primaryVideoTrack?.id &&
+                TrackKind.fromName(track.kind) == TrackKind.OVERLAY &&
+                spec.clips.any { it.trackId == track.id && it.mediaAssetId != null }
+        }
+        for (track in pipTracks) {
+            val built = buildSequenceForTrack(
+                track = track,
+                spec = spec,
+                audioOnly = false,
+                isOverlayTrack = true,
+                maxDurationUs = maxVideoEndUs,
+            )
+            if (built != null) {
+                val inputId = sequences.size
+                sequences += built.sequence
+                overlayTrackMeta[inputId] = BuiltOverlayTrack(inputId, built.usedClips)
+                anyVideoEffectsApplied = true
+                if (built.hasAudioEffects) anyAudioEffectsApplied = true
+            }
+        }
+
+        // 3. ALL unmuted audio tracks (BGM, SFX, voice-over)
         val audioClampUs = if (spec.trimAudioToVideo) maxVideoEndUs else null
         for (track in visibleTracks) {
             if (TrackKind.fromName(track.kind) == TrackKind.AUDIO && !track.muted) {
-                buildSequenceForTrack(track, spec, audioOnly = true, maxDurationUs = audioClampUs)?.let {
-                    sequences += it.first
+                val built = buildSequenceForTrack(
+                    track = track,
+                    spec = spec,
+                    audioOnly = true,
+                    isOverlayTrack = false,
+                    maxDurationUs = audioClampUs,
+                )
+                if (built != null) {
+                    sequences += built.sequence
+                    anyAudioEffectsApplied = true
                 }
             }
         }
@@ -281,30 +423,119 @@ object DanteExportEngine {
             throw IllegalStateException("Tambahkan minimal satu klip video atau gambar sebelum ekspor.")
         }
 
-        val targetFps = spec.fps.coerceIn(24, 60).toFloat()
-        val compositionEffects = mutableListOf<Effect>(
-            Presentation.createForWidthAndHeight(
+        val overlayEffect = buildOverlayEffect(spec)
+        val hasTextOrStickerOverlays = overlayEffect != null
+        val targetFps = spec.fps.coerceIn(24, 60)
+
+        // Smart Transmux detection: instant stream copy when a single video clip has no effects, overlays, or resize needed
+        val soleVideoAsset = if (primaryVideoTrack != null && primaryClipCount == 1 && sequences.size == 1 && !hasTextOrStickerOverlays) {
+            val c = spec.clips.firstOrNull { it.trackId == primaryVideoTrack.id && it.mediaAssetId != null }
+            c?.mediaAssetId?.let { spec.mediaById[it] }
+        } else {
+            null
+        }
+        val sourceMatchesCanvas = soleVideoAsset != null &&
+            MediaKind.fromName(soleVideoAsset.kind) == MediaKind.VIDEO &&
+            abs(soleVideoAsset.width - spec.width) <= 16 &&
+            abs(soleVideoAsset.height - spec.height) <= 16
+        val canTransmuxVideo = sourceMatchesCanvas && !anyVideoEffectsApplied && spec.speedMode == ExportSpeedMode.TURBO
+        val canTransmuxAudio = canTransmuxVideo && !anyAudioEffectsApplied
+
+        val compositionEffects = mutableListOf<Effect>()
+        if (!canTransmuxVideo) {
+            compositionEffects += Presentation.createForWidthAndHeight(
                 spec.width.coerceAtLeast(360),
                 spec.height.coerceAtLeast(360),
                 Presentation.LAYOUT_SCALE_TO_FIT,
-            ),
-            FrameDropEffect.createDefaultFrameDropEffect(targetFps),
+            )
+            // Only attach FrameDropEffect when explicitly capping FPS (avoids extra work in Turbo when source already fits)
+            if (spec.speedMode != ExportSpeedMode.TURBO || targetFps <= 30) {
+                compositionEffects += FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat())
+            }
+            if (overlayEffect != null) compositionEffects += overlayEffect
+        }
+
+        val builder = Composition.Builder(sequences)
+            .setTransmuxVideo(canTransmuxVideo)
+            .setTransmuxAudio(canTransmuxAudio)
+
+        if (!canTransmuxVideo) {
+            builder.setEffects(Effects(emptyList(), compositionEffects))
+        }
+
+        if (overlayTrackMeta.isNotEmpty()) {
+            builder.setVideoCompositorSettings(
+                buildVideoCompositorSettings(
+                    outW = spec.width.coerceAtLeast(360),
+                    outH = spec.height.coerceAtLeast(360),
+                    overlayTracks = overlayTrackMeta,
+                    keyframes = spec.keyframes,
+                )
+            )
+        }
+
+        val totalDurationUs = maxVideoEndUs ?: TimelineEngine.sequenceDurationUs(spec.clips)
+        return BuiltCompositionResult(
+            composition = builder.build(),
+            canTransmux = canTransmuxVideo,
+            totalDurationUs = totalDurationUs,
         )
-
-        val overlayEffect = buildOverlayEffect(spec)
-        if (overlayEffect != null) compositionEffects += overlayEffect
-
-        return Composition.Builder(sequences)
-            .setEffects(Effects(emptyList(), compositionEffects))
-            .build()
     }
+
+    private fun buildVideoCompositorSettings(
+        outW: Int,
+        outH: Int,
+        overlayTracks: Map<Int, BuiltOverlayTrack>,
+        keyframes: List<KeyframeEntity>,
+    ): VideoCompositorSettings {
+        val defaultOverlay = OverlaySettings.Builder().build()
+        val hiddenOverlay = OverlaySettings.Builder().setAlphaScale(0f).build()
+
+        return object : VideoCompositorSettings {
+            override fun getOutputSize(inputSizes: List<Size>): Size = Size(outW, outH)
+
+            override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
+                val trackMeta = overlayTracks[inputId] ?: return defaultOverlay
+                val clip = trackMeta.clips.firstOrNull {
+                    presentationTimeUs >= it.startUs && presentationTimeUs <= (it.startUs + it.durationUs)
+                } ?: return hiddenOverlay
+
+                val studio = StudioParams.fromJsonSafe(clip.studioJson)
+                val localUs = (presentationTimeUs - clip.startUs).coerceIn(0L, clip.durationUs)
+                val posX = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "posX", localUs, studio.posX)
+                val posY = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "posY", localUs, studio.posY)
+                val scale = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "scale", localUs, studio.scaleX)
+                val rot = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "rotation", localUs, studio.rotation)
+                val alpha = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "opacity", localUs, clip.opacity)
+                val sx = (scale * if (studio.flipH) -1f else 1f).coerceIn(-4f, 4f)
+                val sy = (scale * (studio.scaleY / studio.scaleX.coerceAtLeast(0.1f)) * if (studio.flipV) -1f else 1f).coerceIn(-4f, 4f)
+
+                return OverlaySettings.Builder()
+                    .setBackgroundFrameAnchor(posX.coerceIn(0f, 1f) * 2f - 1f, 1f - posY.coerceIn(0f, 1f) * 2f)
+                    .setScale(sx, sy)
+                    .setRotationDegrees(rot)
+                    .setAlphaScale(alpha.coerceIn(0f, 1f))
+                    .build()
+            }
+        }
+    }
+
+    private data class BuiltSequence(
+        val sequence: EditedMediaItemSequence,
+        val endUs: Long,
+        val clipCount: Int,
+        val usedClips: List<ClipEntity>,
+        val hasVideoEffects: Boolean,
+        val hasAudioEffects: Boolean,
+    )
 
     private fun buildSequenceForTrack(
         track: TrackEntity,
         spec: ExportRequestSpec,
         audioOnly: Boolean,
+        isOverlayTrack: Boolean,
         maxDurationUs: Long?,
-    ): Pair<EditedMediaItemSequence, Long>? {
+    ): BuiltSequence? {
         val trackClips = spec.clips
             .filter { it.trackId == track.id && it.mediaAssetId != null }
             .sortedBy { it.startUs }
@@ -312,7 +543,9 @@ object DanteExportEngine {
 
         val builder = EditedMediaItemSequence.Builder()
         var cursorUs = 0L
-        var addedCount = 0
+        val usedClips = mutableListOf<ClipEntity>()
+        var hasVideoEffects = false
+        var hasAudioEffects = false
         var prevOutTransitionKind = TransitionKind.NONE
         var prevOutTransitionDurationUs = 450_000L
 
@@ -326,17 +559,26 @@ object DanteExportEngine {
             val overlapUs = (cursorUs - startUs).coerceAtLeast(0L)
             if (endUs <= cursorUs) continue
             val rawEffectiveDurationUs = (clip.durationUs - overlapUs).coerceAtLeast(50_000L)
-            val clampedEndUs = if (maxDurationUs != null) minOf(maxOf(cursorUs, startUs) + rawEffectiveDurationUs, maxDurationUs) else maxOf(cursorUs, startUs) + rawEffectiveDurationUs
+            val clampedEndUs = if (maxDurationUs != null) {
+                minOf(maxOf(cursorUs, startUs) + rawEffectiveDurationUs, maxDurationUs)
+            } else {
+                maxOf(cursorUs, startUs) + rawEffectiveDurationUs
+            }
             val effectiveDurationUs = (clampedEndUs - maxOf(cursorUs, startUs)).coerceAtLeast(50_000L)
-            val speed = clip.speed.coerceIn(0.25f, 8f)
-            val effectiveInUs = clip.inUs + (overlapUs * speed).roundToLong()
+            val studio = StudioParams.fromJsonSafe(clip.studioJson)
+            val avgSpeed = if (studio.speedCurveEnabled && studio.speedPoints.size >= 2) {
+                TimelineEngine.averageSpeed(studio.speedPoints, clip.speed)
+            } else {
+                clip.speed.coerceIn(0.25f, 4f)
+            }
+            val effectiveInUs = clip.inUs + (overlapUs * avgSpeed).roundToLong()
 
             if (startUs > cursorUs) {
                 builder.addGap(startUs - cursorUs)
             }
 
             val mediaKind = MediaKind.fromName(asset.kind)
-            val calculatedEndSourceUs = effectiveInUs + (effectiveDurationUs * speed).roundToLong()
+            val calculatedEndSourceUs = effectiveInUs + (effectiveDurationUs * avgSpeed).roundToLong()
             val finalEndSourceUs = if (clip.outUs > effectiveInUs) {
                 minOf(clip.outUs, calculatedEndSourceUs)
             } else {
@@ -357,22 +599,22 @@ object DanteExportEngine {
                 }
                 .build()
 
-            val studio = StudioParams.fromJsonSafe(clip.studioJson)
-            val inKind = prevOutTransitionKind
+            val inKind = if (isOverlayTrack) TransitionKind.NONE else prevOutTransitionKind
             val inDur = prevOutTransitionDurationUs
-            val outKind = studio.transitionKind
+            val outKind = if (isOverlayTrack) TransitionKind.NONE else studio.transitionKind
             val outDur = studio.transitionDurationUs
-            prevOutTransitionKind = outKind
+            prevOutTransitionKind = studio.transitionKind
             prevOutTransitionDurationUs = outDur
 
-            val scaleKeyframes = if (!audioOnly) {
-                spec.keyframes
-                    .filter { it.clipId == clip.id && it.property == "scale" }
-                    .sortedBy { it.localUs }
-                    .map { (it.localUs - overlapUs).coerceAtLeast(0L) to it.value }
-            } else {
-                emptyList()
-            }
+            val scaleKfs = if (!audioOnly && !isOverlayTrack) {
+                extractKeyframes(spec.keyframes, clip.id, "scale", overlapUs)
+            } else emptyList()
+            val opacityKfs = if (!audioOnly && !isOverlayTrack) {
+                extractKeyframes(spec.keyframes, clip.id, "opacity", overlapUs)
+            } else emptyList()
+            val rotationKfs = if (!audioOnly && !isOverlayTrack) {
+                extractKeyframes(spec.keyframes, clip.id, "rotation", overlapUs)
+            } else emptyList()
 
             val removeAudio = track.muted || clip.volume <= 0.001f || mediaKind == MediaKind.IMAGE
             val audioProcessors = mutableListOf<AudioProcessor>()
@@ -382,16 +624,18 @@ object DanteExportEngine {
                 studio.fadeInUs > 0L ||
                 studio.fadeOutUs > 0L
             if (!removeAudio && needsEqOrFade) {
+                hasAudioEffects = true
                 audioProcessors += DanteEqualizerAudioProcessor().apply {
                     volumeScale = clip.volume.coerceIn(0f, 1f)
                     gainDb = studio.gainDb
                     setBandsDb(studio.eqBandsDb.toFloatArray())
                     fadeInUs = studio.fadeInUs
                     fadeOutUs = studio.fadeOutUs
-                    clipDurationUs = (effectiveDurationUs * speed).roundToLong()
+                    clipDurationUs = (effectiveDurationUs * avgSpeed).roundToLong()
                 }
             }
             if (!removeAudio && abs(studio.pitchSemitones) > 0.05f) {
+                hasAudioEffects = true
                 val pitchRatio = 2.0.pow((studio.pitchSemitones / 12f).toDouble()).toFloat().coerceIn(0.5f, 2f)
                 audioProcessors += SonicAudioProcessor().apply {
                     setPitch(pitchRatio)
@@ -401,54 +645,85 @@ object DanteExportEngine {
             val videoEffects = mutableListOf<Effect>()
             if (!audioOnly) {
                 if (abs(studio.brightness) > 0.005f) {
+                    hasVideoEffects = true
                     videoEffects += Brightness(studio.brightness.coerceIn(-1f, 1f))
                 }
                 if (abs(studio.contrast - 1f) > 0.005f) {
+                    hasVideoEffects = true
                     videoEffects += Contrast((studio.contrast - 1f).coerceIn(-1f, 1f))
                 }
                 if (abs(studio.saturation - 1f) > 0.005f) {
+                    hasVideoEffects = true
                     videoEffects += HslAdjustment.Builder()
                         .adjustSaturation(((studio.saturation - 1f) * 100f).coerceIn(-100f, 100f))
                         .build()
                 }
-                val sx = studio.scaleX * if (studio.flipH) -1f else 1f
-                val sy = studio.scaleY * if (studio.flipV) -1f else 1f
-                if (sx != 1f || sy != 1f || studio.rotation != 0f) {
-                    videoEffects += ScaleAndRotateTransformation.Builder()
-                        .setScale(sx, sy)
-                        .setRotationDegrees(studio.rotation)
-                        .build()
+                if (studio.chromaEnabled) {
+                    hasVideoEffects = true
+                    videoEffects += DanteChromaKeyEffect(
+                        enabled = true,
+                        keyColorHex = studio.chromaColorHex,
+                        similarity = studio.chromaSimilarity,
+                        smoothness = studio.chromaSmoothness,
+                        spill = studio.chromaSpill,
+                    )
                 }
-                if (clip.opacity < 0.995f) {
-                    videoEffects += AlphaScale(clip.opacity.coerceIn(0.05f, 1f))
-                }
-            }
-
-            // Apply speed BEFORE DanteTransitionEffect so transition & keyframe timestamps match output timeline time!
-            if (mediaKind != MediaKind.IMAGE && abs(speed - 1f) > 0.01f) {
-                val speedPair = Effects.createExperimentalSpeedChangingEffect(
-                    object : SpeedProvider {
-                        override fun getSpeed(timeUs: Long): Float = speed
-                        override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+                if (!isOverlayTrack) {
+                    val sx = studio.scaleX * if (studio.flipH) -1f else 1f
+                    val sy = studio.scaleY * if (studio.flipV) -1f else 1f
+                    if (sx != 1f || sy != 1f || studio.rotation != 0f) {
+                        hasVideoEffects = true
+                        videoEffects += ScaleAndRotateTransformation.Builder()
+                            .setScale(sx, sy)
+                            .setRotationDegrees(studio.rotation)
+                            .build()
                     }
-                )
-                if (!removeAudio) {
-                    audioProcessors += speedPair.first
-                }
-                if (!audioOnly) {
-                    videoEffects += speedPair.second
+                    if (clip.opacity < 0.995f) {
+                        hasVideoEffects = true
+                        videoEffects += AlphaScale(clip.opacity.coerceIn(0.05f, 1f))
+                    }
                 }
             }
 
-            if (!audioOnly && (inKind != TransitionKind.NONE || outKind != TransitionKind.NONE || scaleKeyframes.isNotEmpty())) {
+            // Apply constant speed OR multi-point speed ramp BEFORE DanteTransitionEffect
+            val useSpeedCurve = studio.speedCurveEnabled && studio.speedPoints.size >= 2
+            val sourceClipSpanUs = (finalEndSourceUs - effectiveInUs).coerceAtLeast(100_000L)
+            if (mediaKind != MediaKind.IMAGE && (useSpeedCurve || abs(avgSpeed - 1f) > 0.01f)) {
+                if (!removeAudio) hasAudioEffects = true
+                if (!audioOnly) hasVideoEffects = true
+                val speedProvider = buildSpeedProvider(
+                    useSpeedCurve = useSpeedCurve,
+                    speedPoints = studio.speedPoints,
+                    constantSpeed = clip.speed.coerceIn(0.25f, 4f),
+                    sourceDurationUs = sourceClipSpanUs,
+                )
+                val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
+                if (!removeAudio) audioProcessors += speedPair.first
+                if (!audioOnly) videoEffects += speedPair.second
+            }
+
+            if (!audioOnly && !isOverlayTrack && (
+                    inKind != TransitionKind.NONE ||
+                        outKind != TransitionKind.NONE ||
+                        scaleKfs.isNotEmpty() ||
+                        opacityKfs.isNotEmpty() ||
+                        rotationKfs.isNotEmpty()
+                    )
+            ) {
+                hasVideoEffects = true
                 videoEffects += DanteTransitionEffect(
                     inKind = inKind,
                     inDurationUs = inDur,
                     outKind = outKind,
                     outDurationUs = outDur,
                     clipDurationUs = effectiveDurationUs,
-                    scaleKeyframes = scaleKeyframes,
+                    scaleKeyframes = scaleKfs,
+                    opacityKeyframes = opacityKfs,
+                    rotationKeyframes = rotationKfs,
                     baseScaleX = studio.scaleX,
+                    baseOpacity = clip.opacity,
+                    baseRotation = studio.rotation,
+                    preserveAlpha = studio.chromaEnabled,
                 )
             }
 
@@ -463,10 +738,62 @@ object DanteExportEngine {
             }
 
             builder.addItem(itemBuilder.build())
+            usedClips += clip
             cursorUs = maxOf(cursorUs, startUs) + effectiveDurationUs
-            addedCount++
         }
-        return if (addedCount > 0) builder.build() to cursorUs else null
+
+        return if (usedClips.isNotEmpty()) {
+            BuiltSequence(
+                sequence = builder.build(),
+                endUs = cursorUs,
+                clipCount = usedClips.size,
+                usedClips = usedClips,
+                hasVideoEffects = hasVideoEffects,
+                hasAudioEffects = hasAudioEffects,
+            )
+        } else {
+            null
+        }
+    }
+
+    private fun extractKeyframes(
+        allKeyframes: List<KeyframeEntity>,
+        clipId: String,
+        property: String,
+        overlapUs: Long,
+    ): List<Pair<Long, Float>> {
+        return allKeyframes
+            .filter { it.clipId == clipId && it.property == property }
+            .sortedBy { it.localUs }
+            .map { (it.localUs - overlapUs).coerceAtLeast(0L) to it.value }
+    }
+
+    private fun buildSpeedProvider(
+        useSpeedCurve: Boolean,
+        speedPoints: List<Float>,
+        constantSpeed: Float,
+        sourceDurationUs: Long,
+    ): SpeedProvider {
+        if (!useSpeedCurve || speedPoints.size < 2) {
+            return object : SpeedProvider {
+                override fun getSpeed(timeUs: Long): Float = constantSpeed
+                override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+            }
+        }
+        val segmentCount = 16
+        val segDurationUs = (sourceDurationUs / segmentCount).coerceAtLeast(25_000L)
+        return object : SpeedProvider {
+            override fun getSpeed(timeUs: Long): Float {
+                val p = (timeUs.toFloat() / sourceDurationUs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                return TimelineEngine.speedCurveInterpolate(speedPoints, p).coerceIn(0.25f, 4f)
+            }
+
+            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long {
+                val nextIndex = (timeUs / segDurationUs) + 1L
+                val nextBoundary = nextIndex * segDurationUs
+                return if (nextBoundary < sourceDurationUs) nextBoundary else C.TIME_UNSET
+            }
+        }
     }
 
     private fun buildOverlayEffect(spec: ExportRequestSpec): OverlayEffect? {
@@ -481,11 +808,12 @@ object DanteExportEngine {
         overlayBitmaps += emptyBitmap
         val scaleFactor = (spec.height.coerceAtLeast(360) / 1080f).coerceIn(0.35f, 2.0f)
 
-        val overlays = mutableListOf<androidx.media3.effect.TextureOverlay>()
+        val overlays = mutableListOf<TextureOverlay>()
         for (clip in overlayClips) {
             val studio = StudioParams.fromJsonSafe(clip.studioJson)
             val startUs = clip.startUs
             val endUs = clip.startUs + clip.durationUs
+            val hidden = OverlaySettings.Builder().setAlphaScale(0f).build()
             if (studio.textContent != null) {
                 val bmp = drawTextBitmap(
                     text = studio.textContent,
@@ -496,38 +824,48 @@ object DanteExportEngine {
                     maxFrameWidth = spec.width.coerceAtLeast(360),
                 )
                 overlayBitmaps += bmp
-                val settingsVisible = OverlaySettings.Builder()
-                    .setBackgroundFrameAnchor(studio.posX * 2f - 1f, 1f - studio.posY * 2f)
-                    .setAlphaScale(clip.opacity.coerceIn(0.05f, 1f))
-                    .build()
-                val settingsHidden = OverlaySettings.Builder()
-                    .setAlphaScale(0f)
-                    .build()
                 overlays += object : BitmapOverlay() {
                     override fun getBitmap(presentationTimeUs: Long): Bitmap =
                         if (presentationTimeUs in startUs..endUs) bmp else emptyBitmap
 
-                    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
-                        if (presentationTimeUs in startUs..endUs) settingsVisible else settingsHidden
+                    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+                        if (presentationTimeUs !in startUs..endUs) return hidden
+                        val localUs = (presentationTimeUs - startUs).coerceIn(0L, clip.durationUs)
+                        val px = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posX", localUs, studio.posX)
+                        val py = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posY", localUs, studio.posY)
+                        val sc = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "scale", localUs, 1f)
+                        val rot = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "rotation", localUs, studio.rotation)
+                        val op = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "opacity", localUs, clip.opacity)
+                        return OverlaySettings.Builder()
+                            .setBackgroundFrameAnchor(px * 2f - 1f, 1f - py * 2f)
+                            .setScale(sc.coerceIn(0.2f, 4f), sc.coerceIn(0.2f, 4f))
+                            .setRotationDegrees(rot)
+                            .setAlphaScale(op.coerceIn(0f, 1f))
+                            .build()
+                    }
                 }
             } else if (studio.stickerId != null) {
                 val bmp = drawStickerBitmap(studio.stickerId, scaleFactor)
                 overlayBitmaps += bmp
-                val settingsVisible = OverlaySettings.Builder()
-                    .setBackgroundFrameAnchor(studio.posX * 2f - 1f, 1f - studio.posY * 2f)
-                    .setScale(studio.stickerScale, studio.stickerScale)
-                    .setRotationDegrees(studio.stickerRotation)
-                    .setAlphaScale(clip.opacity.coerceIn(0.05f, 1f))
-                    .build()
-                val settingsHidden = OverlaySettings.Builder()
-                    .setAlphaScale(0f)
-                    .build()
                 overlays += object : BitmapOverlay() {
                     override fun getBitmap(presentationTimeUs: Long): Bitmap =
                         if (presentationTimeUs in startUs..endUs) bmp else emptyBitmap
 
-                    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
-                        if (presentationTimeUs in startUs..endUs) settingsVisible else settingsHidden
+                    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+                        if (presentationTimeUs !in startUs..endUs) return hidden
+                        val localUs = (presentationTimeUs - startUs).coerceIn(0L, clip.durationUs)
+                        val px = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posX", localUs, studio.posX)
+                        val py = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posY", localUs, studio.posY)
+                        val sc = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "scale", localUs, studio.stickerScale)
+                        val rot = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "rotation", localUs, studio.stickerRotation)
+                        val op = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "opacity", localUs, clip.opacity)
+                        return OverlaySettings.Builder()
+                            .setBackgroundFrameAnchor(px * 2f - 1f, 1f - py * 2f)
+                            .setScale(sc.coerceIn(0.2f, 4f), sc.coerceIn(0.2f, 4f))
+                            .setRotationDegrees(rot)
+                            .setAlphaScale(op.coerceIn(0f, 1f))
+                            .build()
+                    }
                 }
             }
         }
@@ -641,7 +979,6 @@ object DanteExportEngine {
         }.getOrDefault(false)
 
         if (!copied) {
-            // Delete incomplete IS_PENDING MediaStore entry so no ghost file remains in Gallery
             runCatching { context.contentResolver.delete(uri, null, null) }
             return null
         }

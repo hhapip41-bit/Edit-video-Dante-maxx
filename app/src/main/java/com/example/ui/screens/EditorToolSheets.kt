@@ -29,7 +29,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Flip
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Stop
@@ -44,6 +47,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -67,6 +72,7 @@ import androidx.media3.common.util.UnstableApi
 import com.example.data.db.ClipEntity
 import com.example.data.model.AspectPreset
 import com.example.data.model.ExportQuality
+import com.example.data.model.ExportSpeedMode
 import com.example.data.model.FilterPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
@@ -109,7 +115,13 @@ fun EditorToolSheet(
     onVoiceOverFinished: (File, Long) -> Unit,
     onTrimStartDelta: (Long) -> Unit,
     onTrimEndDelta: (Long) -> Unit,
-    onStartExport: (resolution: Int, fps: Int, ExportQuality) -> Unit,
+    onAddOverlayMedia: () -> Unit,
+    onUpdateSpeedCurve: (Boolean, List<Float>) -> Unit,
+    onAddKeyframeProp: (String) -> Unit,
+    onAddAllKeyframes: () -> Unit,
+    onDeleteKeyframe: (String) -> Unit,
+    onSeekKeyframe: (Long) -> Unit,
+    onStartExport: (resolution: Int, fps: Int, ExportQuality, ExportSpeedMode) -> Unit,
     onCancelExport: () -> Unit,
     onResetExport: () -> Unit,
 ) {
@@ -219,6 +231,60 @@ fun EditorToolSheet(
                                 )
                             }
                         }
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Kurva Kecepatan (Speed Ramp)", style = MaterialTheme.typography.titleMedium, color = DanteCyan)
+                                Text("Ubah kecepatan secara dinamis di 5 titik klip.", style = MaterialTheme.typography.labelSmall, color = DanteMuted)
+                            }
+                            Switch(
+                                checked = studio.speedCurveEnabled,
+                                onCheckedChange = { enabled -> onUpdateSpeedCurve(enabled, studio.speedPoints) },
+                                colors = SwitchDefaults.colors(checkedThumbColor = DanteOnCyan, checkedTrackColor = DanteCyan),
+                            )
+                        }
+                        if (studio.speedCurveEnabled) {
+                            val rampPresets = listOf(
+                                "Normal" to listOf(1f, 1f, 1f, 1f, 1f),
+                                "Montage" to listOf(0.5f, 1.5f, 2.8f, 1.2f, 0.5f),
+                                "Hero" to listOf(1.6f, 0.5f, 0.35f, 0.7f, 1.8f),
+                                "Flash In" to listOf(3.0f, 2.0f, 1.2f, 0.8f, 0.6f),
+                                "Flash Out" to listOf(0.6f, 0.8f, 1.3f, 2.2f, 3.2f),
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(rampPresets) { (name, pts) ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { onUpdateSpeedCurve(true, pts) },
+                                        label = { Text(name) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            containerColor = DanteSurfaceAlt,
+                                            labelColor = DanteText,
+                                        ),
+                                    )
+                                }
+                            }
+                            val pointLabels = listOf("Titik 1 (Awal)", "Titik 2 (25%)", "Titik 3 (Tengah)", "Titik 4 (75%)", "Titik 5 (Akhir)")
+                            pointLabels.forEachIndexed { idx, lbl ->
+                                val valPt = studio.speedPoints.getOrElse(idx) { 1f }
+                                DanteLabeledSlider(
+                                    label = lbl,
+                                    valueText = String.format(Locale.US, "%.2fx", valPt),
+                                    value = valPt,
+                                    valueRange = 0.25f..4f,
+                                    onValueChange = { next ->
+                                        val nextList = List(5) { i ->
+                                            if (i == idx) next else studio.speedPoints.getOrElse(i) { 1f }
+                                        }
+                                        onUpdateSpeedCurve(true, nextList)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -323,6 +389,165 @@ fun EditorToolSheet(
                             valueRange = 0f..2f,
                             onValueChange = { sat -> onUpdateSelected { c, s -> c to s.copy(saturation = sat) } },
                         )
+                    }
+                }
+
+                EditorTool.CHROMA -> {
+                    if (selected == null) {
+                        Text("Pilih klip video atau foto (disarankan di trek Overlay) untuk mengaktifkan Chroma Key.", color = DanteMuted)
+                    } else {
+                        val chromaColors = listOf(
+                            "#00FF00" to "Hijau",
+                            "#0000FF" to "Biru",
+                            "#00FFFF" to "Cyan",
+                            "#FF00FF" to "Magenta",
+                            "#000000" to "Hitam",
+                            "#FFFFFF" to "Putih",
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Aktifkan Chroma Key", style = MaterialTheme.typography.titleMedium, color = DanteCyan)
+                                Text("Hapus latar hijau/biru secara real-time di preview & ekspor.", style = MaterialTheme.typography.labelSmall, color = DanteMuted)
+                            }
+                            Switch(
+                                checked = studio.chromaEnabled,
+                                onCheckedChange = { en -> onUpdateSelected { c, s -> c to s.copy(chromaEnabled = en) } },
+                                colors = SwitchDefaults.colors(checkedThumbColor = DanteOnCyan, checkedTrackColor = DanteCyan),
+                            )
+                        }
+                        Text("Warna Kunci", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(chromaColors) { (hex, label) ->
+                                val swColor = Color(android.graphics.Color.parseColor(hex))
+                                val isSel = studio.chromaColorHex.equals(hex, ignoreCase = true)
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { onUpdateSelected { c, s -> c to s.copy(chromaEnabled = true, chromaColorHex = hex) } },
+                                    leadingIcon = {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clip(CircleShape)
+                                                .background(swColor)
+                                                .border(1.dp, DanteLine, CircleShape),
+                                        )
+                                    },
+                                    label = { Text(label) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DanteCyan,
+                                        selectedLabelColor = DanteOnCyan,
+                                        containerColor = DanteSurfaceAlt,
+                                        labelColor = DanteText,
+                                    ),
+                                )
+                            }
+                        }
+                        DanteLabeledSlider(
+                            label = "Kemiripan Warna (Similarity)",
+                            valueText = String.format(Locale.US, "%.2f", studio.chromaSimilarity),
+                            value = studio.chromaSimilarity,
+                            valueRange = 0.05f..0.75f,
+                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSimilarity = v) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Kehalusan Tepi (Smoothness)",
+                            valueText = String.format(Locale.US, "%.2f", studio.chromaSmoothness),
+                            value = studio.chromaSmoothness,
+                            valueRange = 0.01f..0.45f,
+                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSmoothness = v) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Hapus Pantulan (Spill)",
+                            valueText = "${(studio.chromaSpill * 100).toInt()}%",
+                            value = studio.chromaSpill,
+                            valueRange = 0f..1f,
+                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSpill = v) } },
+                        )
+                        OutlinedButton(
+                            onClick = onAddOverlayMedia,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("chroma_add_overlay_button"),
+                        ) {
+                            Icon(Icons.Rounded.Layers, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Tambah Video/Foto Overlay (PiP)", color = DanteText)
+                        }
+                    }
+                }
+
+                EditorTool.KEYFRAME -> {
+                    if (selected == null) {
+                        Text("Pilih klip (video, foto, overlay, teks, atau stiker) untuk mengatur keyframe.", color = DanteMuted)
+                    } else {
+                        val clipKfs = remember(state.keyframes, selected.id) {
+                            state.keyframes.filter { it.clipId == selected.id }.sortedBy { it.localUs }
+                        }
+                        Text(
+                            text = "Playhead: ${TimelineEngine.formatTimecode(state.playheadUs)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DanteCyan,
+                        )
+                        Button(
+                            onClick = onAddAllKeyframes,
+                            colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("keyframe_record_all_button"),
+                        ) {
+                            Icon(Icons.Rounded.Diamond, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Rekam Semua Properti (5)", fontWeight = FontWeight.Bold)
+                        }
+                        val propItems = listOf(
+                            "scale" to "Skala",
+                            "posX" to "Posisi X",
+                            "posY" to "Posisi Y",
+                            "rotation" to "Rotasi",
+                            "opacity" to "Opasitas",
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(propItems) { (key, label) ->
+                                OutlinedButton(
+                                    onClick = { onAddKeyframeProp(key) },
+                                    modifier = Modifier.height(48.dp),
+                                ) {
+                                    Text("+ $label", color = DanteText)
+                                }
+                            }
+                        }
+                        if (clipKfs.isEmpty()) {
+                            Text("Belum ada keyframe pada klip ini. Atur posisi/skala/rotasi/opasitas lalu tekan Rekam.", style = MaterialTheme.typography.bodyMedium, color = DanteMuted)
+                        } else {
+                            clipKfs.forEach { kf ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(DanteSurfaceAlt)
+                                        .clickable { onSeekKeyframe(selected.startUs + kf.localUs) }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Rounded.Diamond, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "${kf.property} • ${String.format(Locale.US, "%.2f", kf.value)}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = DanteText,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = TimelineEngine.formatTimecode(selected.startUs + kf.localUs),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = DanteMuted,
+                                    )
+                                    IconButton(onClick = { onDeleteKeyframe(kf.id) }) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = "Hapus keyframe", tint = DanteDanger, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -651,7 +876,7 @@ private fun VoiceOverRecorderPane(onRecorded: (File, Long) -> Unit) {
 private fun ExportPane(
     durationUs: Long,
     exportState: ExportState,
-    onStart: (Int, Int, ExportQuality) -> Unit,
+    onStart: (Int, Int, ExportQuality, ExportSpeedMode) -> Unit,
     onCancel: () -> Unit,
     onReset: () -> Unit,
 ) {
@@ -659,14 +884,15 @@ private fun ExportPane(
     var resolution by remember { mutableIntStateOf(1080) }
     var fps by remember { mutableIntStateOf(30) }
     var quality by remember { mutableStateOf(ExportQuality.TINGGI) }
-    var pendingExportParams by remember { mutableStateOf<Triple<Int, Int, ExportQuality>?>(null) }
+    var speedMode by remember { mutableStateOf(ExportSpeedMode.TURBO) }
+    var pendingExportParams by remember { mutableStateOf<Pair<Triple<Int, Int, ExportQuality>, ExportSpeedMode>?>(null) }
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
         val pending = pendingExportParams
         pendingExportParams = null
         if (pending != null) {
-            onStart(pending.first, pending.second, pending.third)
+            onStart(pending.first.first, pending.first.second, pending.first.third, pending.second)
         }
     }
     val estBytes = remember(durationUs, quality) {
@@ -677,9 +903,12 @@ private fun ExportPane(
         is ExportState.Running -> {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(exportState.statusText, style = MaterialTheme.typography.titleMedium, color = DanteText)
+                if (exportState.speedHint.isNotBlank()) {
+                    Text(exportState.speedHint, style = MaterialTheme.typography.labelMedium, color = DanteCyan)
+                }
                 LinearProgressIndicator(
                     progress = { exportState.progress.coerceIn(0f, 1f) },
                     color = DanteCyan,
@@ -700,6 +929,12 @@ private fun ExportPane(
             ) {
                 Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = DanteSnapGreen, modifier = Modifier.size(44.dp))
                 Text("Ekspor Berhasil!", style = MaterialTheme.typography.titleLarge, color = DanteText)
+                val speedTag = if (exportState.usedTransmux) "Transmux Kilat" else "Hardware Encode"
+                Text(
+                    text = String.format(Locale.US, "Selesai dalam %.1f dtk • %s", exportState.elapsedSec, speedTag),
+                    color = DanteCyan,
+                    style = MaterialTheme.typography.labelMedium,
+                )
                 Text(
                     text = if (exportState.galleryUri != null) "Video disimpan ke Movies/DanteCut." else "File disimpan di penyimpanan lokal aplikasi.",
                     color = DanteMuted,
@@ -722,6 +957,23 @@ private fun ExportPane(
         }
 
         else -> {
+            Text("Mode Kecepatan Ekspor", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ExportSpeedMode.entries) { mode ->
+                    FilterChip(
+                        selected = speedMode == mode,
+                        onClick = { speedMode = mode },
+                        label = { Text(mode.labelId) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DanteCyan,
+                            selectedLabelColor = DanteOnCyan,
+                            containerColor = DanteSurfaceAlt,
+                            labelColor = DanteText,
+                        ),
+                    )
+                }
+            }
+            Text(speedMode.subtitle, style = MaterialTheme.typography.labelSmall, color = DanteMuted)
             Text("Resolusi", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(480 to "480p", 720 to "720p", 1080 to "1080p").forEach { (value, label) ->
@@ -780,10 +1032,10 @@ private fun ExportPane(
                     val needsNotifPrompt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     if (needsNotifPrompt) {
-                        pendingExportParams = Triple(resolution, fps, quality)
+                        pendingExportParams = Triple(resolution, fps, quality) to speedMode
                         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
-                        onStart(resolution, fps, quality)
+                        onStart(resolution, fps, quality, speedMode)
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),

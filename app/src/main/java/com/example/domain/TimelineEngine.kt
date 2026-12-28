@@ -256,6 +256,24 @@ object TimelineEngine {
         return points[i] + (points[i + 1] - points[i]) * frac
     }
 
+    fun effectiveSpeed(clip: ClipEntity, studio: StudioParams, localUs: Long): Float {
+        if (!studio.speedCurveEnabled || studio.speedPoints.size < 2) {
+            return clip.speed.coerceIn(0.25f, 4f)
+        }
+        val progress = (localUs.toFloat() / clip.durationUs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+        return speedCurveInterpolate(studio.speedPoints, progress).coerceIn(0.25f, 4f)
+    }
+
+    fun averageSpeed(points: List<Float>, fallback: Float = 1f): Float {
+        if (points.size < 2) return fallback.coerceIn(0.25f, 4f)
+        val samples = 24
+        var sum = 0f
+        for (i in 0 until samples) {
+            sum += speedCurveInterpolate(points, i.toFloat() / (samples - 1).toFloat()).coerceIn(0.25f, 4f)
+        }
+        return (sum / samples).coerceIn(0.25f, 4f)
+    }
+
     fun formatTimecode(timeUs: Long): String {
         val totalMs = (timeUs / 1_000L).coerceAtLeast(0L)
         val mins = totalMs / 60_000L

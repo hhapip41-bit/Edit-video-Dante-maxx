@@ -20,6 +20,7 @@ import com.example.data.db.ProjectEntity
 import com.example.data.db.TrackEntity
 import com.example.data.model.AspectPreset
 import com.example.data.model.ExportQuality
+import com.example.data.model.ExportSpeedMode
 import com.example.data.model.FilterPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
@@ -54,7 +55,9 @@ enum class EditorTool(val label: String) {
     SPEED("Kecepatan"),
     AUDIO("Audio & EQ"),
     FILTER("Filter"),
+    CHROMA("Chroma Key"),
     OPACITY("Opasitas"),
+    KEYFRAME("Keyframe"),
     TEXT("Teks"),
     STICKER("Stiker"),
     TRANSITION("Transisi"),
@@ -257,7 +260,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     val videoTrack = tracks.firstOrNull { TrackKind.fromName(it.kind) == TrackKind.VIDEO }
                         ?: TrackEntity(UUID.randomUUID().toString(), proj.id, TrackKind.VIDEO.name, "Video Utama", 0).also { tracks = tracks + it }
                     val audioTrack = tracks.firstOrNull { TrackKind.fromName(it.kind) == TrackKind.AUDIO }
-                        ?: TrackEntity(UUID.randomUUID().toString(), proj.id, TrackKind.AUDIO.name, "Audio", tracks.size).also { tracks = tracks + it }
+                        ?: TrackEntity(UUID.randomUUID().toString(), proj.id, TrackKind.AUDIO.name, "Audio 1", tracks.size).also { tracks = tracks + it }
 
                     var videoEnd = clips.filter { it.trackId == videoTrack.id }.maxOfOrNull { it.startUs + it.durationUs } ?: 0L
                     var audioEnd = clips.filter { it.trackId == audioTrack.id }.maxOfOrNull { it.startUs + it.durationUs } ?: 0L
@@ -292,6 +295,124 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     state.copy(tracks = tracks, clips = clips, mediaById = nextMedia)
                 }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun addOverlayMediaToActiveProject(uris: List<Uri>) {
+        val proj = _editor.value.project ?: return
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val assets = repo.importMediaUris(uris, proj.id)
+                    .filter { MediaKind.fromName(it.kind) != MediaKind.AUDIO }
+                if (assets.isEmpty()) {
+                    showToast("Pilih file video atau foto untuk overlay PiP.")
+                    return@launch
+                }
+                mutateTimeline(pushHistory = true) { state ->
+                    val nextMedia = state.mediaById + assets.associateBy { it.id }
+                    var tracks = state.tracks
+                    var clips = state.clips
+                    val overlayCount = tracks.count { TrackKind.fromName(it.kind) == TrackKind.OVERLAY }
+                    val newOverlayTrack = TrackEntity(
+                        id = UUID.randomUUID().toString(),
+                        projectId = proj.id,
+                        kind = TrackKind.OVERLAY.name,
+                        name = "Overlay ${overlayCount + 1}",
+                        sortIndex = tracks.size,
+                    )
+                    tracks = tracks + newOverlayTrack
+                    var cursor = state.playheadUs.coerceAtLeast(0L)
+                    var lastClipId: String? = null
+                    for (asset in assets) {
+                        val c = ClipEntity(
+                            id = UUID.randomUUID().toString(),
+                            trackId = newOverlayTrack.id,
+                            mediaAssetId = asset.id,
+                            name = asset.displayName,
+                            startUs = cursor,
+                            durationUs = asset.durationUs,
+                            inUs = 0L,
+                            outUs = asset.durationUs,
+                            studioJson = StudioParams(
+                                scaleX = 0.55f,
+                                scaleY = 0.55f,
+                                posX = 0.5f,
+                                posY = 0.5f,
+                            ).toJsonString(),
+                        )
+                        clips = clips + c
+                        lastClipId = c.id
+                        cursor += asset.durationUs
+                    }
+                    state.copy(
+                        tracks = tracks,
+                        clips = clips,
+                        mediaById = nextMedia,
+                        selectedClipId = lastClipId ?: state.selectedClipId,
+                    )
+                }
+                showToast("${assets.size} overlay PiP ditambahkan di playhead.")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun addAudioToNewTrack(uris: List<Uri>) {
+        val proj = _editor.value.project ?: return
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val assets = repo.importMediaUris(uris, proj.id)
+                    .filter { MediaKind.fromName(it.kind) == MediaKind.AUDIO }
+                if (assets.isEmpty()) {
+                    showToast("Pilih file audio (MP3/M4A/WAV) dari HP Anda.")
+                    return@launch
+                }
+                mutateTimeline(pushHistory = true) { state ->
+                    val nextMedia = state.mediaById + assets.associateBy { it.id }
+                    var tracks = state.tracks
+                    var clips = state.clips
+                    val audioCount = tracks.count { TrackKind.fromName(it.kind) == TrackKind.AUDIO }
+                    val newAudioTrack = TrackEntity(
+                        id = UUID.randomUUID().toString(),
+                        projectId = proj.id,
+                        kind = TrackKind.AUDIO.name,
+                        name = "Audio ${audioCount + 1}",
+                        sortIndex = tracks.size,
+                    )
+                    tracks = tracks + newAudioTrack
+                    var cursor = state.playheadUs.coerceAtLeast(0L)
+                    var lastClipId: String? = null
+                    for (asset in assets) {
+                        val c = ClipEntity(
+                            id = UUID.randomUUID().toString(),
+                            trackId = newAudioTrack.id,
+                            mediaAssetId = asset.id,
+                            name = asset.displayName,
+                            startUs = cursor,
+                            durationUs = asset.durationUs,
+                            inUs = 0L,
+                            outUs = asset.durationUs,
+                        )
+                        clips = clips + c
+                        lastClipId = c.id
+                        cursor += asset.durationUs
+                    }
+                    state.copy(
+                        tracks = tracks,
+                        clips = clips,
+                        mediaById = nextMedia,
+                        selectedClipId = lastClipId ?: state.selectedClipId,
+                    )
+                }
+                showToast("Trek audio baru ditambahkan (${assets.size} file).")
             } finally {
                 _isBusy.value = false
             }
@@ -730,25 +851,79 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addKeyframeAtPlayhead() {
+    fun addKeyframeAtPlayhead(property: String = "scale") {
         val state = _editor.value
         val proj = state.project ?: return
-        val clip = state.selectedClip ?: return
+        val clip = state.selectedClip ?: run {
+            showToast("Pilih klip terlebih dahulu.")
+            return
+        }
         val localUs = (state.playheadUs - clip.startUs).coerceIn(0L, clip.durationUs)
         val studio = TimelineEngine.parseStudio(clip)
+        val value = when (property) {
+            "posX" -> studio.posX
+            "posY" -> studio.posY
+            "rotation" -> studio.rotation
+            "opacity" -> clip.opacity
+            else -> studio.scaleX
+        }
         val kf = KeyframeEntity(
             id = UUID.randomUUID().toString(),
             projectId = proj.id,
             clipId = clip.id,
-            property = "scale",
+            property = property,
             localUs = localUs,
-            value = studio.scaleX,
+            value = value,
         )
-        viewModelScope.launch {
-            repo.upsertKeyframe(kf)
-            _editor.update { it.copy(keyframes = it.keyframes + kf) }
-            triggerLightHaptic()
-            showToast("Keyframe ditambahkan di ${TimelineEngine.formatTimecode(state.playheadUs)}")
+        mutateTimeline(pushHistory = true) { s ->
+            val cleaned = s.keyframes.filterNot {
+                it.clipId == clip.id && it.property == property && kotlin.math.abs(it.localUs - localUs) < 40_000L
+            }
+            s.copy(keyframes = cleaned + kf)
+        }
+        triggerLightHaptic()
+        showToast("Keyframe $property di ${TimelineEngine.formatTimecode(state.playheadUs)}")
+    }
+
+    fun addAllKeyframesAtPlayhead() {
+        val state = _editor.value
+        val proj = state.project ?: return
+        val clip = state.selectedClip ?: run {
+            showToast("Pilih klip terlebih dahulu.")
+            return
+        }
+        val localUs = (state.playheadUs - clip.startUs).coerceIn(0L, clip.durationUs)
+        val studio = TimelineEngine.parseStudio(clip)
+        val props = listOf(
+            "scale" to studio.scaleX,
+            "posX" to studio.posX,
+            "posY" to studio.posY,
+            "rotation" to studio.rotation,
+            "opacity" to clip.opacity,
+        )
+        val newKfs = props.map { (prop, value) ->
+            KeyframeEntity(
+                id = UUID.randomUUID().toString(),
+                projectId = proj.id,
+                clipId = clip.id,
+                property = prop,
+                localUs = localUs,
+                value = value,
+            )
+        }
+        mutateTimeline(pushHistory = true) { s ->
+            val cleaned = s.keyframes.filterNot {
+                it.clipId == clip.id && kotlin.math.abs(it.localUs - localUs) < 40_000L
+            }
+            s.copy(keyframes = cleaned + newKfs)
+        }
+        triggerLightHaptic()
+        showToast("5 keyframe direkam di ${TimelineEngine.formatTimecode(state.playheadUs)}")
+    }
+
+    fun deleteKeyframe(keyframeId: String) {
+        mutateTimeline(pushHistory = true) { s ->
+            s.copy(keyframes = s.keyframes.filterNot { it.id == keyframeId })
         }
     }
 
@@ -757,9 +932,32 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         val existing = state.keyframes.firstOrNull { it.id == keyframeId } ?: return
         val clip = state.clips.firstOrNull { it.id == existing.clipId } ?: return
         val updated = existing.copy(localUs = newLocalUs.coerceIn(0L, clip.durationUs))
-        viewModelScope.launch {
-            repo.upsertKeyframe(updated)
-            _editor.update { s -> s.copy(keyframes = s.keyframes.map { if (it.id == keyframeId) updated else it }) }
+        mutateTimeline(pushHistory = true) { s ->
+            s.copy(keyframes = s.keyframes.map { if (it.id == keyframeId) updated else it })
+        }
+    }
+
+    fun updateSpeedCurve(enabled: Boolean, points: List<Float>) {
+        val targetId = _editor.value.selectedClipId ?: return
+        val safePts = if (points.size >= 2) points.map { it.coerceIn(0.25f, 4f) } else listOf(1f, 1f, 1f, 1f, 1f)
+        mutateTimeline(pushHistory = true) { state ->
+            state.copy(
+                clips = state.clips.map { clip ->
+                    if (clip.id == targetId) {
+                        val oldStudio = TimelineEngine.parseStudio(clip)
+                        val oldAvg = if (oldStudio.speedCurveEnabled) {
+                            TimelineEngine.averageSpeed(oldStudio.speedPoints, clip.speed)
+                        } else {
+                            clip.speed.coerceIn(0.25f, 4f)
+                        }
+                        val sourceSpan = (clip.durationUs * oldAvg).toLong()
+                        val newAvg = if (enabled) TimelineEngine.averageSpeed(safePts, clip.speed) else clip.speed.coerceIn(0.25f, 4f)
+                        val nextDur = (sourceSpan / newAvg).toLong().coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US)
+                        val nextStudio = oldStudio.copy(speedCurveEnabled = enabled, speedPoints = safePts)
+                        clip.copy(durationUs = nextDur, studioJson = nextStudio.toJsonString())
+                    } else clip
+                }
+            )
         }
     }
 
@@ -816,7 +1014,12 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         scheduleDebouncedSave()
     }
 
-    fun startExport(resolutionShortSide: Int, fps: Int, quality: ExportQuality) {
+    fun startExport(
+        resolutionShortSide: Int,
+        fps: Int,
+        quality: ExportQuality,
+        speedMode: ExportSpeedMode = ExportSpeedMode.TURBO,
+    ) {
         val state = _editor.value
         val proj = state.project ?: return
         val app = getApplication<Application>()
@@ -834,7 +1037,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
             projectName = proj.name,
             outputPath = outputFile.absolutePath,
             status = "running",
-            resolutionLabel = "${resolutionShortSide}p · ${fps}fps",
+            resolutionLabel = "${resolutionShortSide}p · ${fps}fps · ${speedMode.labelId}",
             message = "Menyiapkan…",
         )
         viewModelScope.launch {
@@ -850,6 +1053,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 height = outH,
                 fps = fps,
                 videoBitrateBps = quality.bitrateBps,
+                speedMode = speedMode,
                 tracks = state.tracks,
                 clips = state.clips,
                 keyframes = state.keyframes,

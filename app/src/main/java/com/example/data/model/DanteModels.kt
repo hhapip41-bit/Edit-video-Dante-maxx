@@ -83,6 +83,12 @@ enum class ExportQuality(val labelId: String, val bitrateBps: Int) {
     MAKSIMAL("Maksimal", 24_000_000),
 }
 
+enum class ExportSpeedMode(val labelId: String, val subtitle: String) {
+    TURBO("Turbo HW", "Prioritas hardware tercepat & smart transmux"),
+    SEIMBANG("Seimbang", "Cepat dengan kualitas tajam untuk sosmed"),
+    TERBAIK("Kualitas Pro", "Fokus ketajaman & detail warna maksimal"),
+}
+
 enum class StickerItem(val id: String, val label: String, val colorHex: String) {
     STAR("bintang", "Bintang", "#F59E0B"),
     BADGE_NEW("lencana", "BARU", "#06B6D4"),
@@ -116,6 +122,12 @@ data class StudioParams(
     val transitionKind: TransitionKind = TransitionKind.NONE,
     val transitionDurationUs: Long = 450_000L,
     val speedPoints: List<Float> = listOf(1f, 1f, 1f, 1f, 1f),
+    val speedCurveEnabled: Boolean = false,
+    val chromaEnabled: Boolean = false,
+    val chromaColorHex: String = "#00FF00",
+    val chromaSimilarity: Float = 0.28f,
+    val chromaSmoothness: Float = 0.12f,
+    val chromaSpill: Float = 0.20f,
     val stickerId: String? = null,
     val stickerScale: Float = 1f,
     val stickerRotation: Float = 0f,
@@ -144,6 +156,12 @@ data class StudioParams(
         put("transition", transitionKind.name)
         put("transitionDurationUs", transitionDurationUs)
         put("speedPoints", JSONArray(speedPoints.map { it.toDouble() }))
+        put("speedCurveEnabled", speedCurveEnabled)
+        put("chromaEnabled", chromaEnabled)
+        put("chromaColorHex", chromaColorHex)
+        put("chromaSimilarity", chromaSimilarity.toDouble())
+        put("chromaSmoothness", chromaSmoothness.toDouble())
+        put("chromaSpill", chromaSpill.toDouble())
         if (stickerId != null) put("stickerId", stickerId)
         put("stickerScale", stickerScale.toDouble())
         put("stickerRotation", stickerRotation.toDouble())
@@ -190,6 +208,12 @@ data class StudioParams(
                     transitionKind = TransitionKind.fromName(obj.optString("transition", "NONE")),
                     transitionDurationUs = obj.optLong("transitionDurationUs", 450_000L).coerceIn(100_000L, 2_000_000L),
                     speedPoints = speedPts,
+                    speedCurveEnabled = obj.optBoolean("speedCurveEnabled", false),
+                    chromaEnabled = obj.optBoolean("chromaEnabled", false),
+                    chromaColorHex = obj.optString("chromaColorHex", "#00FF00").ifBlank { "#00FF00" },
+                    chromaSimilarity = obj.optDouble("chromaSimilarity", 0.28).toFloat().coerceIn(0.05f, 0.75f),
+                    chromaSmoothness = obj.optDouble("chromaSmoothness", 0.12).toFloat().coerceIn(0.01f, 0.45f),
+                    chromaSpill = obj.optDouble("chromaSpill", 0.20).toFloat().coerceIn(0f, 1f),
                     stickerId = obj.optString("stickerId").takeIf { it.isNotBlank() },
                     stickerScale = obj.optDouble("stickerScale", 1.0).toFloat().coerceIn(0.4f, 3f),
                     stickerRotation = obj.optDouble("stickerRotation", 0.0).toFloat(),

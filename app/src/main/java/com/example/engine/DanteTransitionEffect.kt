@@ -30,11 +30,20 @@ class DanteTransitionEffect(
     private val outDurationUs: Long,
     private val clipDurationUs: Long,
     private val scaleKeyframes: List<Pair<Long, Float>> = emptyList(),
+    private val opacityKeyframes: List<Pair<Long, Float>> = emptyList(),
+    private val rotationKeyframes: List<Pair<Long, Float>> = emptyList(),
     private val baseScaleX: Float = 1f,
+    private val baseOpacity: Float = 1f,
+    private val baseRotation: Float = 0f,
+    private val preserveAlpha: Boolean = false,
 ) : GlEffect {
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean =
-        inKind == TransitionKind.NONE && outKind == TransitionKind.NONE && scaleKeyframes.isEmpty()
+        inKind == TransitionKind.NONE &&
+            outKind == TransitionKind.NONE &&
+            scaleKeyframes.isEmpty() &&
+            opacityKeyframes.isEmpty() &&
+            rotationKeyframes.isEmpty()
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         return TransitionShaderProgram(
@@ -45,7 +54,12 @@ class DanteTransitionEffect(
             outDurationUs = outDurationUs.coerceIn(100_000L, (clipDurationUs / 2L).coerceAtLeast(100_000L)),
             clipDurationUs = clipDurationUs.coerceAtLeast(200_000L),
             scaleKeyframes = scaleKeyframes.sortedBy { it.first },
+            opacityKeyframes = opacityKeyframes.sortedBy { it.first },
+            rotationKeyframes = rotationKeyframes.sortedBy { it.first },
             baseScaleX = baseScaleX.coerceAtLeast(0.1f),
+            baseOpacity = baseOpacity.coerceIn(0.05f, 1f),
+            baseRotation = baseRotation,
+            preserveAlpha = preserveAlpha,
         )
     }
 }
@@ -59,11 +73,17 @@ private class TransitionShaderProgram(
     private val outDurationUs: Long,
     private val clipDurationUs: Long,
     private val scaleKeyframes: List<Pair<Long, Float>>,
+    private val opacityKeyframes: List<Pair<Long, Float>>,
+    private val rotationKeyframes: List<Pair<Long, Float>>,
     private val baseScaleX: Float,
+    private val baseOpacity: Float,
+    private val baseRotation: Float,
+    private val preserveAlpha: Boolean,
 ) : SingleFrameGlShaderProgram(useHdr) {
 
     private var program: GlProgram? = null
     private var firstPtsUs: Long = C.TIME_UNSET
+    private var frameAspect: Float = 1f
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         if (program == null) {
@@ -79,6 +99,7 @@ private class TransitionShaderProgram(
                 throw VideoFrameProcessingException(e)
             }
         }
+        frameAspect = if (inputHeight > 0) inputWidth.toFloat() / inputHeight.toFloat() else 1f
         return Size(inputWidth, inputHeight)
     }
 
@@ -136,11 +157,25 @@ private class TransitionShaderProgram(
         }
 
         val kfZoom = if (scaleKeyframes.isNotEmpty()) {
-            (evaluateScaleKeyframe(localUs) / baseScaleX).coerceIn(0.2f, 4f)
+            (evaluateKeyframe(scaleKeyframes, localUs, baseScaleX) / baseScaleX).coerceIn(0.2f, 4f)
         } else {
             1f
         }
         zoom *= kfZoom
+
+        val kfAlpha = if (opacityKeyframes.isNotEmpty()) {
+            (evaluateKeyframe(opacityKeyframes, localUs, baseOpacity) / baseOpacity).coerceIn(0f, 1.5f)
+        } else {
+            1f
+        }
+        alpha = (alpha * kfAlpha).coerceIn(0f, 1f)
+
+        val deltaRotDeg = if (rotationKeyframes.isNotEmpty()) {
+            evaluateKeyframe(rotationKeyframes, localUs, baseRotation) - baseRotation
+        } else {
+            0f
+        }
+        val deltaRotRad = (deltaRotDeg * PI / 180.0).toFloat()
 
         try {
             glProgram.use()
@@ -149,6 +184,9 @@ private class TransitionShaderProgram(
             glProgram.setFloatUniform("uFlash", flash)
             glProgram.setFloatUniform("uShiftX", shiftX)
             glProgram.setFloatUniform("uZoom", zoom)
+            glProgram.setFloatUniform("uRotRad", deltaRotRad)
+            glProgram.setFloatUniform("uAspect", frameAspect)
+            glProgram.setFloatUniform("uPreserveAlpha", if (preserveAlpha) 1f else 0f)
             glProgram.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GlUtil.checkGlError()
@@ -177,20 +215,20 @@ private class TransitionShaderProgram(
         return 1f - inv * inv * inv
     }
 
-    private fun evaluateScaleKeyframe(localUs: Long): Float {
-        if (scaleKeyframes.isEmpty()) return baseScaleX
-        if (localUs <= scaleKeyframes.first().first) return scaleKeyframes.first().second
-        if (localUs >= scaleKeyframes.last().first) return scaleKeyframes.last().second
-        for (i in 0 until scaleKeyframes.size - 1) {
-            val (t0, v0) = scaleKeyframes[i]
-            val (t1, v1) = scaleKeyframes[i + 1]
+    private fun evaluateKeyframe(points: List<Pair<Long, Float>>, localUs: Long, fallback: Float): Float {
+        if (points.isEmpty()) return fallback
+        if (localUs <= points.first().first) return points.first().second
+        if (localUs >= points.last().first) return points.last().second
+        for (i in 0 until points.size - 1) {
+            val (t0, v0) = points[i]
+            val (t1, v1) = points[i + 1]
             if (localUs in t0..t1) {
                 val span = (t1 - t0).coerceAtLeast(1L).toFloat()
                 val p = ((localUs - t0).toFloat() / span).coerceIn(0f, 1f)
                 return v0 + (v1 - v0) * p
             }
         }
-        return baseScaleX
+        return fallback
     }
 
     companion object {
@@ -213,18 +251,32 @@ private class TransitionShaderProgram(
             uniform float uFlash;
             uniform float uShiftX;
             uniform float uZoom;
+            uniform float uRotRad;
+            uniform float uAspect;
+            uniform float uPreserveAlpha;
             varying vec2 vTexSamplingCoord;
             void main() {
-                vec2 uv = (vTexSamplingCoord - vec2(0.5)) / max(uZoom, 0.001) + vec2(0.5);
+                vec2 centered = (vTexSamplingCoord - vec2(0.5)) / max(uZoom, 0.001);
+                if (abs(uRotRad) > 0.0005) {
+                    float c = cos(-uRotRad);
+                    float s = sin(-uRotRad);
+                    vec2 scaled = vec2(centered.x * uAspect, centered.y);
+                    scaled = vec2(scaled.x * c - scaled.y * s, scaled.x * s + scaled.y * c);
+                    centered = vec2(scaled.x / max(uAspect, 0.001), scaled.y);
+                }
+                vec2 uv = centered + vec2(0.5);
                 uv.x += uShiftX;
                 if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-                    gl_FragColor = vec4(vec3(uFlash), 1.0);
+                    float outA = mix(1.0, 0.0, uPreserveAlpha);
+                    gl_FragColor = vec4(vec3(uFlash) * outA, outA);
                     return;
                 }
                 vec4 src = texture2D(uTexSampler, uv);
+                float outA = mix(1.0, src.a * uAlpha, uPreserveAlpha);
                 vec3 faded = src.rgb * uAlpha;
-                vec3 flashed = mix(faded, vec3(1.0), uFlash);
-                gl_FragColor = vec4(flashed, 1.0);
+                vec3 flashTarget = vec3(mix(1.0, src.a * uAlpha, uPreserveAlpha));
+                vec3 flashed = mix(faded, flashTarget, uFlash);
+                gl_FragColor = vec4(flashed, outA);
             }
         """
     }

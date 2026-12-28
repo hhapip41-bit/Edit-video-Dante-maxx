@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.CenterFocusStrong
@@ -111,6 +112,7 @@ fun TimelineBoard(
     onToggleSnap: () -> Unit,
     onZoomChange: (Float) -> Unit,
     onAddMedia: () -> Unit,
+    onAddOverlay: () -> Unit,
     onAddFile: () -> Unit,
     onAddText: () -> Unit,
     onAddAudioTrack: () -> Unit,
@@ -172,6 +174,16 @@ fun TimelineBoard(
                     onClick = onAddMedia,
                 )
                 TimelineActionChip(
+                    label = "Overlay",
+                    icon = Icons.Rounded.Layers,
+                    onClick = onAddOverlay,
+                )
+                TimelineActionChip(
+                    label = "Audio+",
+                    icon = Icons.Rounded.GraphicEq,
+                    onClick = onAddAudioTrack,
+                )
+                TimelineActionChip(
                     label = "File",
                     icon = Icons.Rounded.Add,
                     onClick = onAddFile,
@@ -180,11 +192,6 @@ fun TimelineBoard(
                     label = "Teks",
                     icon = Icons.Rounded.TextFields,
                     onClick = onAddText,
-                )
-                TimelineActionChip(
-                    label = "Audio",
-                    icon = Icons.Rounded.GraphicEq,
-                    onClick = onAddAudioTrack,
                 )
             }
             // Interactive Snap Toggle (fixes Dante-cut static non-clickable "Snap aktif" text!)
@@ -456,7 +463,7 @@ private fun TrackGutterCell(
     onToggleMute: () -> Unit,
     onToggleLock: () -> Unit,
 ) {
-    val shortLabel = TrackKind.fromName(track.kind).labelId
+    val shortLabel = track.name.ifBlank { TrackKind.fromName(track.kind).labelId }
     Column(
         modifier = Modifier
             .width(GUTTER_WIDTH)
@@ -648,11 +655,17 @@ private fun ClipBlockItem(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
+                    val kfColor = when (kf.property) {
+                        "posX", "posY" -> DanteCyan
+                        "rotation" -> Color(0xFFC084FC)
+                        "opacity" -> Color.White
+                        else -> DanteWarning
+                    }
                     Box(
                         modifier = Modifier
                             .size(10.dp)
                             .clip(RoundedCornerShape(2.dp))
-                            .background(DanteWarning)
+                            .background(kfColor)
                             .border(1.dp, Color.Black, RoundedCornerShape(2.dp)),
                     )
                 }
