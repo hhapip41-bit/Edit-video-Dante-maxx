@@ -1,0 +1,6 @@
+{
+  "name": "Dante Cut",
+  "description": "Editor video offline-first berbasis Media3 ExoPlayer & Transformer dengan timeline multi-trek, keyframe, EQ 5-band, dan ekspor tanpa watermark.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

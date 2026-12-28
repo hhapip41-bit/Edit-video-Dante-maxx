@@ -1,0 +1,807 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Diamond
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.FilterVintage
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Opacity
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.TextFields
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import com.example.data.model.AspectPreset
+import com.example.data.model.MediaKind
+import com.example.data.model.StickerItem
+import com.example.data.model.StudioParams
+import com.example.data.model.TrackKind
+import com.example.data.model.TransitionKind
+import com.example.data.model.safeParseColorInt
+import com.example.domain.TimelineEngine
+import com.example.engine.DantePreviewEngine
+import com.example.ui.DanteViewModel
+import com.example.ui.EditorTool
+import com.example.ui.theme.DanteBg
+import com.example.ui.theme.DanteCyan
+import com.example.ui.theme.DanteLine
+import com.example.ui.theme.DanteMuted
+import com.example.ui.theme.DanteOnCyan
+import com.example.ui.theme.DanteSurface
+import com.example.ui.theme.DanteSurfaceAlt
+import com.example.ui.theme.DanteText
+import kotlinx.coroutines.delay
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+@UnstableApi
+@Composable
+fun EditorWorkspace(viewModel: DanteViewModel) {
+    val state by viewModel.editor.collectAsStateWithLifecycle()
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // Single persistent Media3 ExoPlayer instance (no destroy/recreate black flashes!)
+    val previewEngine = remember { DantePreviewEngine(context) }
+
+    LaunchedEffect(previewEngine) {
+        previewEngine.setOnClipEnded {
+            viewModel.onActiveClipPlaybackEnded()
+        }
+    }
+
+    // Lifecycle-aware pause & full release (fixes background audio leak!)
+    DisposableEffect(lifecycleOwner, previewEngine) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.pausePlayback()
+                previewEngine.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            previewEngine.release()
+        }
+    }
+
+    // Toast feedback via Snackbar
+    LaunchedEffect(state.toastMessage) {
+        val msg = state.toastMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearToast()
+    }
+
+    // Safe BackHandler hierarchy: Fullscreen -> Tool Sheet -> Home
+    BackHandler {
+        when {
+            state.fullscreenPreview -> viewModel.setFullscreen(false)
+            state.activeTool != null -> viewModel.setActiveTool(null)
+            else -> viewModel.navigateHome()
+        }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 8),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addMediaToActiveProject(uris)
+    }
+
+    val documentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.addMediaToActiveProject(uris)
+    }
+
+    val activeVideoClip = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+    }
+    val activeMedia = activeVideoClip?.mediaAssetId?.let { state.mediaById[it] }
+    val activeStudio = remember(activeVideoClip?.studioJson) {
+        activeVideoClip?.let { TimelineEngine.parseStudio(it) } ?: StudioParams()
+    }
+    val activeTrackMuted = activeVideoClip?.let { clip ->
+        state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+    } ?: false
+
+    // Active secondary audio clip (BGM / voice-over)
+    val activeAudioClip = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.AUDIO, state.playheadUs).firstOrNull()
+    }
+    val activeAudioMedia = activeAudioClip?.mediaAssetId?.let { state.mediaById[it] }
+    val activeAudioStudio = remember(activeAudioClip?.studioJson) {
+        activeAudioClip?.let { TimelineEngine.parseStudio(it) } ?: StudioParams()
+    }
+    val activeAudioTrackMuted = activeAudioClip?.let { clip ->
+        state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+    } ?: false
+
+    // Live keyframe scale interpolation (applied via graphicsLayer to avoid GL rebuild churn during playback)
+    val hasScaleKeyframes = remember(state.keyframes, activeVideoClip?.id) {
+        activeVideoClip != null && state.keyframes.any { it.clipId == activeVideoClip.id && it.property == "scale" }
+    }
+    val keyframeScaleMultiplier = if (activeVideoClip != null && hasScaleKeyframes) {
+        val localUs = (state.playheadUs - activeVideoClip.startUs).coerceAtLeast(0L)
+        val kfScale = TimelineEngine.evaluateKeyframeProperty(
+            keyframes = state.keyframes,
+            clipId = activeVideoClip.id,
+            property = "scale",
+            localUs = localUs,
+            fallback = activeStudio.scaleX,
+        )
+        (kfScale / activeStudio.scaleX.coerceAtLeast(0.1f)).coerceIn(0.2f, 4f)
+    } else {
+        1f
+    }
+
+    // Live transition preview state matching DanteTransitionEffect shader used in MP4 export
+    val transitionVisual = remember(activeVideoClip?.id, state.clips, state.playheadUs) {
+        if (activeVideoClip == null) {
+            TransitionVisual()
+        } else {
+            val trackClips = state.clips
+                .filter { it.trackId == activeVideoClip.trackId }
+                .sortedBy { it.startUs }
+            val idx = trackClips.indexOfFirst { it.id == activeVideoClip.id }
+            val prevStudio = if (idx > 0) TimelineEngine.parseStudio(trackClips[idx - 1]) else null
+            val inKind = prevStudio?.transitionKind ?: TransitionKind.NONE
+            val inDur = (prevStudio?.transitionDurationUs ?: 450_000L).coerceIn(100_000L, (activeVideoClip.durationUs / 2L).coerceAtLeast(100_000L))
+            val outKind = activeStudio.transitionKind
+            val outDur = activeStudio.transitionDurationUs.coerceIn(100_000L, (activeVideoClip.durationUs / 2L).coerceAtLeast(100_000L))
+            val localUs = (state.playheadUs - activeVideoClip.startUs).coerceAtLeast(0L)
+
+            var kind = TransitionKind.NONE
+            var progress = 1f
+            var entering = true
+            if (inKind != TransitionKind.NONE && localUs < inDur) {
+                kind = inKind
+                progress = (localUs.toFloat() / inDur.toFloat()).coerceIn(0f, 1f)
+                entering = true
+            } else if (outKind != TransitionKind.NONE && localUs > activeVideoClip.durationUs - outDur) {
+                kind = outKind
+                val elapsed = (localUs - (activeVideoClip.durationUs - outDur)).coerceIn(0L, outDur)
+                progress = 1f - (elapsed.toFloat() / outDur.toFloat()).coerceIn(0f, 1f)
+                entering = false
+            }
+            val inv = 1f - progress
+            val eased = 1f - inv * inv * inv
+            when (kind) {
+                TransitionKind.NONE -> TransitionVisual()
+                TransitionKind.FADE, TransitionKind.DISSOLVE -> TransitionVisual(alpha = eased)
+                TransitionKind.FLASH -> TransitionVisual(
+                    alpha = 0.25f + 0.75f * eased,
+                    flash = sin((1f - progress) * PI).toFloat().coerceIn(0f, 1f) * 0.92f,
+                )
+                TransitionKind.SLIDE_LEFT -> TransitionVisual(
+                    alpha = 0.15f + 0.85f * eased,
+                    shiftFractionX = if (entering) -(1f - eased) * 0.35f else (1f - eased) * 0.35f,
+                )
+                TransitionKind.SLIDE_RIGHT -> TransitionVisual(
+                    alpha = 0.15f + 0.85f * eased,
+                    shiftFractionX = if (entering) (1f - eased) * 0.35f else -(1f - eased) * 0.35f,
+                )
+                TransitionKind.ZOOM_IN -> TransitionVisual(
+                    alpha = 0.2f + 0.8f * eased,
+                    zoom = 1f + (1f - eased) * 0.22f,
+                )
+            }
+        }
+    }
+
+    // Real PCM waveform peak extraction for timeline assets
+    var waveformVersion by remember { mutableIntStateOf(0) }
+    val mediaIdsKey = remember(state.clips, state.mediaById) {
+        state.clips.mapNotNull { it.mediaAssetId }.distinct().sorted().joinToString(",")
+    }
+    LaunchedEffect(mediaIdsKey) {
+        val assets = state.clips
+            .mapNotNull { it.mediaAssetId?.let { id -> state.mediaById[id] } }
+            .distinctBy { it.id }
+        for (asset in assets) {
+            if (viewModel.repo.extractWaveformPeaks(asset)) {
+                waveformVersion++
+            }
+        }
+    }
+
+    // Bind active video clip to primary ExoPlayer (diff-checked inside DantePreviewEngine!)
+    LaunchedEffect(activeVideoClip?.id, activeVideoClip?.studioJson, activeVideoClip?.volume, activeVideoClip?.speed, activeVideoClip?.opacity, activeTrackMuted, state.isPlaying, state.playheadUs / 50_000L) {
+        val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
+        if (isVideo && activeVideoClip != null) {
+            val sourceSeek = TimelineEngine.sourceTimeUs(activeVideoClip, state.playheadUs)
+            previewEngine.bindClip(
+                clip = activeVideoClip,
+                uriString = activeMedia?.uri,
+                sourceSeekUs = sourceSeek,
+                isPlaying = state.isPlaying,
+                trackMuted = activeTrackMuted,
+                studio = activeStudio,
+            )
+        } else {
+            previewEngine.bindClip(null, null, 0L, false, false, StudioParams())
+        }
+    }
+
+    // Bind active secondary audio clip (BGM / voice-over) to synchronized audio-only ExoPlayer
+    LaunchedEffect(activeAudioClip?.id, activeAudioClip?.studioJson, activeAudioClip?.volume, activeAudioClip?.speed, activeAudioTrackMuted, state.isPlaying, state.playheadUs / 50_000L) {
+        if (activeAudioClip != null && activeAudioMedia != null) {
+            val sourceSeek = TimelineEngine.sourceTimeUs(activeAudioClip, state.playheadUs)
+            previewEngine.bindAudioClip(
+                clip = activeAudioClip,
+                uriString = activeAudioMedia.uri,
+                sourceSeekUs = sourceSeek,
+                isPlaying = state.isPlaying,
+                trackMuted = activeAudioTrackMuted,
+                studio = activeAudioStudio,
+            )
+        } else {
+            previewEngine.bindAudioClip(null, null, 0L, false, false, StudioParams())
+        }
+    }
+
+    // SINGLE master-clock poll loop during playback (replaces conflicting JS setInterval!)
+    LaunchedEffect(state.isPlaying, activeVideoClip?.id, activeMedia?.kind) {
+        if (!state.isPlaying) return@LaunchedEffect
+        val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
+        while (true) {
+            delay(33L)
+            if (isVideo) {
+                viewModel.syncPlayheadFromEngine(previewEngine.currentTimelinePositionUs(state.playheadUs))
+            } else {
+                val next = state.playheadUs + 33_333L
+                if (next >= state.durationUs) {
+                    viewModel.onActiveClipPlaybackEnded()
+                    break
+                } else {
+                    viewModel.syncPlayheadFromEngine(next)
+                }
+            }
+        }
+    }
+
+    // Active overlays (FIXED visibleText bug: only shows text clips spanning playheadUs!)
+    val activeTexts = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.TEXT, state.playheadUs)
+    }
+    val activeStickers = remember(state.tracks, state.clips, state.playheadUs) {
+        TimelineEngine.activeClipsForKind(state.tracks, state.clips, TrackKind.STICKER, state.playheadUs)
+    }
+
+    val project = state.project
+    var resolutionMenuOpen by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxSize().background(DanteBg)) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Clean Top Bar (all 48.dp touch targets!)
+            if (!state.fullscreenPreview) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(
+                        onClick = { viewModel.navigateHome() },
+                        modifier = Modifier.testTag("editor_close_button"),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Kembali ke beranda", tint = DanteText)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Box {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = DanteSurfaceAlt,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .border(1.dp, DanteLine, RoundedCornerShape(999.dp))
+                                .clickable { resolutionMenuOpen = true },
+                        ) {
+                            Text(
+                                text = "${project?.height ?: 1920}p · ${project?.fpsNum ?: 30}fps",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DanteText,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = resolutionMenuOpen,
+                            onDismissRequest = { resolutionMenuOpen = false },
+                            containerColor = DanteSurfaceAlt,
+                        ) {
+                            listOf(
+                                Triple("9:16 • 30fps", AspectPreset.RATIO_9_16, 30),
+                                Triple("9:16 • 60fps", AspectPreset.RATIO_9_16, 60),
+                                Triple("16:9 • 30fps", AspectPreset.RATIO_16_9, 30),
+                                Triple("1:1 • 30fps", AspectPreset.RATIO_1_1, 30),
+                            ).forEach { (label, aspect, fps) ->
+                                DropdownMenuItem(
+                                    text = { Text(label, color = DanteText) },
+                                    onClick = {
+                                        resolutionMenuOpen = false
+                                        viewModel.updateProjectAspectAndFps(aspect, fps)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { viewModel.setActiveTool(EditorTool.EXPORT) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.height(40.dp).testTag("editor_export_button"),
+                    ) {
+                        Text("Ekspor", fontWeight = FontWeight.ExtraBold)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+            }
+
+            // 2. Aspect-Fitted Preview Stage
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(if (state.fullscreenPreview) 1f else 0.44f)
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                val aspectRatio = remember(project?.width, project?.height) {
+                    val w = (project?.width ?: 1080).coerceAtLeast(1).toFloat()
+                    val h = (project?.height ?: 1920).coerceAtLeast(1).toFloat()
+                    (w / h).coerceIn(0.45f, 2.4f)
+                }
+
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(aspectRatio)
+                        .background(Color(0xFF050507))
+                        .clip(RoundedCornerShape(4.dp)),
+                ) {
+                    val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                    val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+
+                    // Single Persistent Media3 PlayerView (kept mounted across video clips)
+                    val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
+                    if (isVideo) {
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    useController = false
+                                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                    setKeepContentOnPlayerReset(true)
+                                    player = previewEngine.player
+                                }
+                            },
+                            update = { pv ->
+                                if (pv.player !== previewEngine.player) pv.player = previewEngine.player
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = keyframeScaleMultiplier * transitionVisual.zoom
+                                    scaleY = keyframeScaleMultiplier * transitionVisual.zoom
+                                    translationX = transitionVisual.shiftFractionX * canvasW
+                                }
+                                .alpha((activeVideoClip?.opacity ?: 1f) * transitionVisual.alpha),
+                        )
+                    } else if (activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.IMAGE) {
+                        val colorFilter = remember(activeStudio.brightness, activeStudio.contrast, activeStudio.saturation) {
+                            val satMatrix = ColorMatrix().apply { setToSaturation(activeStudio.saturation.coerceIn(0f, 2f)) }
+                            val c = activeStudio.contrast.coerceIn(0.5f, 1.8f)
+                            val bOffset = activeStudio.brightness.coerceIn(-1f, 1f) * 255f + (1f - c) * 128f
+                            val bcMatrix = ColorMatrix(
+                                floatArrayOf(
+                                    c, 0f, 0f, 0f, bOffset,
+                                    0f, c, 0f, 0f, bOffset,
+                                    0f, 0f, c, 0f, bOffset,
+                                    0f, 0f, 0f, 1f, 0f,
+                                )
+                            )
+                            bcMatrix.timesAssign(satMatrix)
+                            ColorFilter.colorMatrix(bcMatrix)
+                        }
+                        val imgScaleX = activeStudio.scaleX * keyframeScaleMultiplier * transitionVisual.zoom * if (activeStudio.flipH) -1f else 1f
+                        val imgScaleY = activeStudio.scaleY * keyframeScaleMultiplier * transitionVisual.zoom * if (activeStudio.flipV) -1f else 1f
+                        AsyncImage(
+                            model = activeMedia.uri,
+                            contentDescription = activeVideoClip?.name,
+                            contentScale = ContentScale.Fit,
+                            colorFilter = colorFilter,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = imgScaleX
+                                    scaleY = imgScaleY
+                                    translationX = transitionVisual.shiftFractionX * canvasW
+                                    rotationZ = activeStudio.rotation
+                                }
+                                .alpha((activeVideoClip?.opacity ?: 1f) * transitionVisual.alpha),
+                        )
+                    } else {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Tidak ada klip di playhead", color = DanteMuted, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+
+                    // Flash transition overlay matching GL shader
+                    if (transitionVisual.flash > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.White.copy(alpha = transitionVisual.flash.coerceIn(0f, 1f))),
+                        )
+                    }
+
+                    // Draggable Text Overlays
+                    activeTexts.forEach { textClip ->
+                        val ts = TimelineEngine.parseStudio(textClip)
+                        val xPx = (ts.posX * canvasW).roundToInt()
+                        val yPx = (ts.posY * canvasH).roundToInt()
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(xPx - 80, yPx - 28) }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(safeParseColorInt(ts.textBgHex, 0x880A0A0D.toInt())))
+                                .border(
+                                    width = if (textClip.id == state.selectedClipId) 1.5.dp else 0.dp,
+                                    color = if (textClip.id == state.selectedClipId) DanteCyan else Color.Transparent,
+                                    shape = RoundedCornerShape(6.dp),
+                                )
+                                .pointerInput(textClip.id) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        val nextX = (ts.posX + drag.x / canvasW).coerceIn(0.08f, 0.92f)
+                                        val nextY = (ts.posY + drag.y / canvasH).coerceIn(0.08f, 0.92f)
+                                        viewModel.moveOverlayClip(textClip.id, nextX, nextY)
+                                    }
+                                }
+                                .clickable { viewModel.selectClip(textClip.id) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = ts.textContent ?: textClip.name,
+                                color = Color(safeParseColorInt(ts.textColorHex)),
+                                fontSize = (ts.textSizeSp * 0.65f).sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+
+                    // Draggable Sticker Overlays
+                    activeStickers.forEach { stClip ->
+                        val ss = TimelineEngine.parseStudio(stClip)
+                        val stickerInfo = StickerItem.entries.firstOrNull { it.id == ss.stickerId } ?: StickerItem.STAR
+                        val bgCol = Color(safeParseColorInt(stickerInfo.colorHex))
+                        val xPx = (ss.posX * canvasW).roundToInt()
+                        val yPx = (ss.posY * canvasH).roundToInt()
+                        Box(
+                            modifier = Modifier
+                                .offset { IntOffset(xPx - 44, yPx - 22) }
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bgCol)
+                                .border(
+                                    width = if (stClip.id == state.selectedClipId) 2.dp else 0.dp,
+                                    color = Color.White,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .pointerInput(stClip.id) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        val nextX = (ss.posX + drag.x / canvasW).coerceIn(0.08f, 0.92f)
+                                        val nextY = (ss.posY + drag.y / canvasH).coerceIn(0.08f, 0.92f)
+                                        viewModel.moveOverlayClip(stClip.id, nextX, nextY)
+                                    }
+                                }
+                                .clickable { viewModel.selectClip(stClip.id) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(stickerInfo.label, color = DanteOnCyan, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                if (state.fullscreenPreview) {
+                    IconButton(
+                        onClick = { viewModel.setFullscreen(false) },
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .padding(8.dp),
+                    ) {
+                        Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar layar penuh", tint = Color.White)
+                    }
+                }
+            }
+
+            // 3. Uncluttered 48.dp Transport Bar (replaces cramped Unicode buttons!)
+            if (!state.fullscreenPreview) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .background(DanteSurface)
+                        .border(0.5.dp, DanteLine)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { viewModel.setFullscreen(true) }) {
+                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Layar penuh", tint = DanteText)
+                    }
+                    Text(
+                        text = TimelineEngine.formatTimecode(state.playheadUs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DanteText,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    IconButton(
+                        onClick = { viewModel.togglePlaying() },
+                        modifier = Modifier.testTag("transport_play_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (state.isPlaying) "Jeda" else "Putar",
+                            tint = DanteCyan,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = { viewModel.addKeyframeAtPlayhead() }) {
+                        Icon(Icons.Rounded.Diamond, contentDescription = "Tambah keyframe", tint = DanteText, modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = { viewModel.undo() }, enabled = state.canUndo) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = "Urungkan",
+                            tint = if (state.canUndo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                        )
+                    }
+                    IconButton(onClick = { viewModel.redo() }, enabled = state.canRedo) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = "Ulangi",
+                            tint = if (state.canRedo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                        )
+                    }
+                }
+
+                // 4. Multi-Track Timeline OR Active Tool Sheet
+                Box(modifier = Modifier.fillMaxWidth().weight(0.56f)) {
+                    if (state.activeTool != null) {
+                        EditorToolSheet(
+                            tool = state.activeTool!!,
+                            state = state,
+                            exportState = exportState,
+                            isBusy = isBusy,
+                            onClose = { viewModel.setActiveTool(null) },
+                            onUpdateSelected = viewModel::updateSelectedClip,
+                            onApplyFilter = viewModel::applyFilterToSelected,
+                            onRemoveBackground = viewModel::removeBackgroundFromSelectedPhoto,
+                            onSetTransition = viewModel::setClipTransition,
+                            onAddText = viewModel::addTextOverlay,
+                            onAddSticker = viewModel::addStickerOverlay,
+                            onUpdateAspectFps = viewModel::updateProjectAspectAndFps,
+                            onVoiceOverFinished = viewModel::addVoiceOverClip,
+                            onTrimStartDelta = { delta ->
+                                state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, true, c.startUs + delta) }
+                            },
+                            onTrimEndDelta = { delta ->
+                                state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, false, c.startUs + c.durationUs + delta) }
+                            },
+                            onStartExport = viewModel::startExport,
+                            onCancelExport = viewModel::cancelExport,
+                            onResetExport = viewModel::resetExportState,
+                        )
+                    } else {
+                        TimelineBoard(
+                            tracks = state.tracks,
+                            clips = state.clips,
+                            markers = state.markers,
+                            keyframes = state.keyframes,
+                            mediaById = state.mediaById,
+                            selectedClipId = state.selectedClipId,
+                            playheadUs = state.playheadUs,
+                            durationUs = state.durationUs,
+                            snapping = state.snapping,
+                            snapGuideUs = state.activeSnapGuideUs,
+                            zoomPxPerSec = state.zoomPxPerSec,
+                            waveformProvider = remember(waveformVersion) { { assetId -> viewModel.repo.getWaveformBars(assetId) } },
+                            onToggleSnap = viewModel::toggleSnapping,
+                            onZoomChange = viewModel::setZoom,
+                            onAddMedia = {
+                                runCatching {
+                                    mediaPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
+                                    }.onFailure {
+                                        viewModel.showToast("Tidak dapat membuka pemilih media.")
+                                    }
+                                }
+                            },
+                            onAddFile = {
+                                runCatching {
+                                    documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
+                                }.onFailure {
+                                    viewModel.showToast("Tidak dapat membuka pengelola file.")
+                                }
+                            },
+                            onAddText = { viewModel.setActiveTool(EditorTool.TEXT) },
+                            onAddAudioTrack = {
+                                runCatching {
+                                    documentPicker.launch(arrayOf("audio/*"))
+                                }.onFailure {
+                                    viewModel.addTrack(TrackKind.AUDIO)
+                                }
+                            },
+                            onToggleTrackMute = viewModel::toggleTrackMute,
+                            onToggleTrackLock = viewModel::toggleTrackLock,
+                            onSelectClip = viewModel::selectClip,
+                            onScrub = viewModel::scrubTo,
+                            onScrubEnd = viewModel::endScrub,
+                            onTrim = viewModel::trimClipEdge,
+                            onReorder = viewModel::reorderClip,
+                            onUpdateSnapGuide = viewModel::updateSnapGuide,
+                            onClickTransitionJoin = { clipId -> viewModel.setActiveTool(EditorTool.TRANSITION, transitionClipId = clipId) },
+                            onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
+                            onRetimeKeyframe = viewModel::retimeKeyframe,
+                        )
+                    }
+                }
+
+                // 5. Modern Vector Bottom Editor Dock (respecting navigationBars insets!)
+                val dockItems = remember {
+                    listOf(
+                        DockItem("Bagi", Icons.Rounded.ContentCut) { viewModel.splitSelectedClip() },
+                        DockItem("Pangkas", Icons.Rounded.Tune) { viewModel.setActiveTool(EditorTool.TRIM) },
+                        DockItem("Speed", Icons.Rounded.Speed) { viewModel.setActiveTool(EditorTool.SPEED) },
+                        DockItem("Audio", Icons.Rounded.GraphicEq) { viewModel.setActiveTool(EditorTool.AUDIO) },
+                        DockItem("Filter", Icons.Rounded.FilterVintage) { viewModel.setActiveTool(EditorTool.FILTER) },
+                        DockItem("Opasitas", Icons.Rounded.Opacity) { viewModel.setActiveTool(EditorTool.OPACITY) },
+                        DockItem("Teks", Icons.Rounded.TextFields) { viewModel.setActiveTool(EditorTool.TEXT) },
+                        DockItem("Stiker", Icons.Rounded.EmojiEmotions) { viewModel.setActiveTool(EditorTool.STICKER) },
+                        DockItem("Transisi", Icons.Rounded.SwapHoriz) { viewModel.setActiveTool(EditorTool.TRANSITION) },
+                        DockItem("Rekam", Icons.Rounded.Mic) { viewModel.setActiveTool(EditorTool.VOICEOVER) },
+                        DockItem("Rasio", Icons.Rounded.AspectRatio) { viewModel.setActiveTool(EditorTool.RATIO) },
+                        DockItem("Duplikat", Icons.Rounded.FileCopy) { viewModel.duplicateSelectedClip() },
+                        DockItem("Hapus", Icons.Rounded.Delete) { viewModel.deleteSelectedClip() },
+                    )
+                }
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(DanteBg)
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(dockItems, key = { it.label }) { item ->
+                        Column(
+                            modifier = Modifier
+                                .width(66.dp)
+                                .height(60.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = item.onClick),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(item.icon, contentDescription = item.label, tint = DanteText, modifier = Modifier.size(21.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Text(item.label, style = MaterialTheme.typography.labelMedium, color = DanteMuted, maxLines = 1, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 56.dp),
+        )
+    }
+}
+
+private data class DockItem(
+    val label: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+)
+
+private data class TransitionVisual(
+    val alpha: Float = 1f,
+    val flash: Float = 0f,
+    val shiftFractionX: Float = 0f,
+    val zoom: Float = 1f,
+)

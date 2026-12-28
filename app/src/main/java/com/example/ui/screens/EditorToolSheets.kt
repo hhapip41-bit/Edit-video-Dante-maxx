@@ -1,0 +1,796 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Flip
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.media3.common.util.UnstableApi
+import com.example.data.db.ClipEntity
+import com.example.data.model.AspectPreset
+import com.example.data.model.ExportQuality
+import com.example.data.model.FilterPreset
+import com.example.data.model.MediaKind
+import com.example.data.model.StickerItem
+import com.example.data.model.StudioParams
+import com.example.data.model.TransitionKind
+import com.example.domain.TimelineEngine
+import com.example.engine.ExportState
+import com.example.engine.VoiceOverRecorder
+import com.example.ui.EditorTool
+import com.example.ui.EditorUiState
+import com.example.ui.components.DanteLabeledSlider
+import com.example.ui.theme.DanteCyan
+import com.example.ui.theme.DanteDanger
+import com.example.ui.theme.DanteLine
+import com.example.ui.theme.DanteMuted
+import com.example.ui.theme.DanteOnCyan
+import com.example.ui.theme.DanteSnapGreen
+import com.example.ui.theme.DanteSurface
+import com.example.ui.theme.DanteSurfaceAlt
+import com.example.ui.theme.DanteText
+import kotlinx.coroutines.delay
+import java.io.File
+import java.util.Locale
+
+@UnstableApi
+@Composable
+fun EditorToolSheet(
+    tool: EditorTool,
+    state: EditorUiState,
+    exportState: ExportState,
+    isBusy: Boolean = false,
+    onClose: () -> Unit,
+    onUpdateSelected: ((ClipEntity, StudioParams) -> Pair<ClipEntity, StudioParams>) -> Unit,
+    onApplyFilter: (FilterPreset) -> Unit,
+    onRemoveBackground: () -> Unit,
+    onSetTransition: (clipId: String, TransitionKind, Long) -> Unit,
+    onAddText: (String, String) -> Unit,
+    onAddSticker: (StickerItem) -> Unit,
+    onUpdateAspectFps: (AspectPreset, Int) -> Unit,
+    onVoiceOverFinished: (File, Long) -> Unit,
+    onTrimStartDelta: (Long) -> Unit,
+    onTrimEndDelta: (Long) -> Unit,
+    onStartExport: (resolution: Int, fps: Int, ExportQuality) -> Unit,
+    onCancelExport: () -> Unit,
+    onResetExport: () -> Unit,
+) {
+    val selected = state.selectedClip
+    val studio = remember(selected?.studioJson) {
+        selected?.let { TimelineEngine.parseStudio(it) } ?: StudioParams()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(DanteSurface)
+            .border(1.dp, DanteLine, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+    ) {
+        // Header with 48.dp close button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, contentDescription = "Tutup panel alat", tint = DanteText)
+            }
+            Text(
+                text = tool.label,
+                style = MaterialTheme.typography.titleMedium,
+                color = DanteText,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onClose) {
+                Text("Selesai", color = DanteCyan, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when (tool) {
+                EditorTool.TRIM -> {
+                    if (selected == null) {
+                        Text("Pilih klip di timeline untuk memangkas.", color = DanteMuted)
+                    } else {
+                        Text(
+                            text = "Durasi saat ini: ${TimelineEngine.formatTimecode(selected.durationUs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DanteCyan,
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onTrimStartDelta(-500_000L) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                                Text("Awal -0.5d", color = DanteText)
+                            }
+                            OutlinedButton(onClick = { onTrimStartDelta(500_000L) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                                Text("Awal +0.5d", color = DanteText)
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onTrimEndDelta(-500_000L) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                                Text("Akhir -0.5d", color = DanteText)
+                            }
+                            OutlinedButton(onClick = { onTrimEndDelta(500_000L) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                                Text("Akhir +0.5d", color = DanteText)
+                            }
+                        }
+                    }
+                }
+
+                EditorTool.SPEED -> {
+                    if (selected == null) {
+                        Text("Pilih klip terlebih dahulu.", color = DanteMuted)
+                    } else {
+                        DanteLabeledSlider(
+                            label = "Kecepatan Putar",
+                            valueText = String.format(Locale.US, "%.2fx", selected.speed),
+                            value = selected.speed,
+                            valueRange = 0.25f..4f,
+                            onValueChange = { speed ->
+                                onUpdateSelected { clip, s ->
+                                    val newDur = ((clip.durationUs * clip.speed) / speed).toLong().coerceAtLeast(250_000L)
+                                    clip.copy(speed = speed, durationUs = newDur) to s
+                                }
+                            },
+                        )
+                        Text("Preset Kecepatan", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(listOf(0.5f, 0.75f, 1f, 1.5f, 2f, 3f)) { preset ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(selected.speed - preset) < 0.05f,
+                                    onClick = {
+                                        onUpdateSelected { clip, s ->
+                                            val newDur = ((clip.durationUs * clip.speed) / preset).toLong().coerceAtLeast(250_000L)
+                                            clip.copy(speed = preset, durationUs = newDur) to s
+                                        }
+                                    },
+                                    label = { Text("${preset}x") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DanteCyan,
+                                        selectedLabelColor = DanteOnCyan,
+                                        containerColor = DanteSurfaceAlt,
+                                        labelColor = DanteText,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                EditorTool.AUDIO -> {
+                    if (selected == null) {
+                        Text("Pilih klip untuk mengatur volume & EQ 5-band.", color = DanteMuted)
+                    } else {
+                        DanteLabeledSlider(
+                            label = "Volume Klip",
+                            valueText = "${(selected.volume * 100).toInt()}%",
+                            value = selected.volume,
+                            valueRange = 0f..1f,
+                            onValueChange = { v -> onUpdateSelected { c, s -> c.copy(volume = v) to s } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Gain (dB)",
+                            valueText = String.format(Locale.US, "%+.1f dB", studio.gainDb),
+                            value = studio.gainDb,
+                            valueRange = -12f..12f,
+                            onValueChange = { g -> onUpdateSelected { c, s -> c to s.copy(gainDb = g) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Nada / Pitch",
+                            valueText = String.format(Locale.US, "%+.1f st", studio.pitchSemitones),
+                            value = studio.pitchSemitones,
+                            valueRange = -6f..6f,
+                            onValueChange = { p -> onUpdateSelected { c, s -> c to s.copy(pitchSemitones = p) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Fade In Audio",
+                            valueText = String.format(Locale.US, "%.2f dtk", studio.fadeInUs / 1_000_000f),
+                            value = (studio.fadeInUs / 1_000_000f).coerceIn(0f, 2f),
+                            valueRange = 0f..2f,
+                            onValueChange = { sec ->
+                                onUpdateSelected { c, s -> c to s.copy(fadeInUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
+                            },
+                        )
+                        DanteLabeledSlider(
+                            label = "Fade Out Audio",
+                            valueText = String.format(Locale.US, "%.2f dtk", studio.fadeOutUs / 1_000_000f),
+                            value = (studio.fadeOutUs / 1_000_000f).coerceIn(0f, 2f),
+                            valueRange = 0f..2f,
+                            onValueChange = { sec ->
+                                onUpdateSelected { c, s -> c to s.copy(fadeOutUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
+                            },
+                        )
+                        Text("Equalizer 5-Band Live", style = MaterialTheme.typography.titleMedium, color = DanteCyan)
+                        val eqLabels = listOf("60Hz (Bass)", "250Hz (Hangat)", "1kHz (Vokal)", "4kHz (Jernih)", "12kHz (Udara)")
+                        eqLabels.forEachIndexed { idx, label ->
+                            val currentDb = studio.eqBandsDb.getOrElse(idx) { 0f }
+                            DanteLabeledSlider(
+                                label = label,
+                                valueText = String.format(Locale.US, "%+.1f dB", currentDb),
+                                value = currentDb,
+                                valueRange = -12f..12f,
+                                onValueChange = { db ->
+                                    val nextBands = studio.eqBandsDb.toMutableList().apply { set(idx, db) }
+                                    onUpdateSelected { c, s -> c to s.copy(eqBandsDb = nextBands) }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                EditorTool.FILTER -> {
+                    if (selected == null) {
+                        Text("Pilih klip terlebih dahulu.", color = DanteMuted)
+                    } else {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(FilterPreset.entries) { filter ->
+                                FilterChip(
+                                    selected = studio.filter == filter,
+                                    onClick = { onApplyFilter(filter) },
+                                    label = { Text(filter.labelId) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DanteCyan,
+                                        selectedLabelColor = DanteOnCyan,
+                                        containerColor = DanteSurfaceAlt,
+                                        labelColor = DanteText,
+                                    ),
+                                )
+                            }
+                        }
+                        DanteLabeledSlider(
+                            label = "Kecerahan",
+                            valueText = String.format(Locale.US, "%+.2f", studio.brightness),
+                            value = studio.brightness,
+                            valueRange = -0.5f..0.5f,
+                            onValueChange = { b -> onUpdateSelected { c, s -> c to s.copy(brightness = b) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Kontras",
+                            valueText = String.format(Locale.US, "%.2fx", studio.contrast),
+                            value = studio.contrast,
+                            valueRange = 0.5f..1.8f,
+                            onValueChange = { ct -> onUpdateSelected { c, s -> c to s.copy(contrast = ct) } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Saturasi",
+                            valueText = String.format(Locale.US, "%.2fx", studio.saturation),
+                            value = studio.saturation,
+                            valueRange = 0f..2f,
+                            onValueChange = { sat -> onUpdateSelected { c, s -> c to s.copy(saturation = sat) } },
+                        )
+                    }
+                }
+
+                EditorTool.OPACITY -> {
+                    if (selected == null) {
+                        Text("Pilih klip terlebih dahulu.", color = DanteMuted)
+                    } else {
+                        DanteLabeledSlider(
+                            label = "Opasitas",
+                            valueText = "${(selected.opacity * 100).toInt()}%",
+                            value = selected.opacity,
+                            valueRange = 0.1f..1f,
+                            onValueChange = { op -> onUpdateSelected { c, s -> c.copy(opacity = op) to s } },
+                        )
+                        DanteLabeledSlider(
+                            label = "Skala",
+                            valueText = String.format(Locale.US, "%.2fx", studio.scaleX),
+                            value = studio.scaleX,
+                            valueRange = 0.5f..2.2f,
+                            onValueChange = { sc -> onUpdateSelected { c, s -> c to s.copy(scaleX = sc, scaleY = sc) } },
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onUpdateSelected { c, s -> c to s.copy(rotation = (s.rotation + 90f) % 360f) } },
+                                modifier = Modifier.weight(1f).height(48.dp),
+                            ) {
+                                Icon(Icons.Rounded.RotateRight, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Putar 90°", color = DanteText)
+                            }
+                            OutlinedButton(
+                                onClick = { onUpdateSelected { c, s -> c to s.copy(flipH = !s.flipH) } },
+                                modifier = Modifier.weight(1f).height(48.dp),
+                            ) {
+                                Icon(Icons.Rounded.Flip, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Balik H", color = DanteText)
+                            }
+                        }
+                        val selectedMedia = selected.mediaAssetId?.let { state.mediaById[it] }
+                        val isImage = selectedMedia != null && MediaKind.fromName(selectedMedia.kind) == MediaKind.IMAGE
+                        Spacer(Modifier.height(4.dp))
+                        Button(
+                            onClick = onRemoveBackground,
+                            enabled = isImage && !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DanteSurfaceAlt,
+                                contentColor = DanteCyan,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .border(1.dp, if (isImage) DanteCyan.copy(alpha = 0.6f) else DanteLine, RoundedCornerShape(999.dp))
+                                .testTag("remove_bg_button"),
+                        ) {
+                            if (isBusy) {
+                                CircularProgressIndicator(color = DanteCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Memproses latar foto…", fontWeight = FontWeight.Bold)
+                            } else {
+                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Hapus Latar Foto (ML Kit)", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        if (!isImage) {
+                            Text(
+                                text = "Pilih klip foto untuk menggunakan hapus latar lokal ML Kit.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DanteMuted,
+                            )
+                        }
+                    }
+                }
+
+                EditorTool.TEXT -> {
+                    var textInput by remember { mutableStateOf("") }
+                    val palette = listOf("#FFFFFF", "#06B6D4", "#F59E0B", "#FF6B6B", "#4ADE80", "#0A0A0D")
+                    var selectedColor by remember { mutableStateOf("#FFFFFF") }
+                    OutlinedTextField(
+                        value = textInput,
+                        onValueChange = { textInput = it },
+                        label = { Text("Tulis teks overlay") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        palette.forEach { hex ->
+                            val swatchColor = Color(android.graphics.Color.parseColor(hex))
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                                    .border(
+                                        width = if (selectedColor == hex) 3.dp else 1.dp,
+                                        color = if (selectedColor == hex) DanteCyan else DanteLine,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable { selectedColor = hex },
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            onAddText(textInput, selectedColor)
+                            textInput = ""
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) { Text("Tambah Teks di Playhead", fontWeight = FontWeight.Bold) }
+                }
+
+                EditorTool.STICKER -> {
+                    Text("Ketuk stiker untuk menambahkan di playhead.", style = MaterialTheme.typography.bodyMedium, color = DanteMuted)
+                    StickerItem.entries.chunked(2).forEach { pair ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { st ->
+                                val chipCol = Color(android.graphics.Color.parseColor(st.colorHex))
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(DanteSurfaceAlt)
+                                        .border(1.dp, chipCol.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                        .clickable { onAddSticker(st) }
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Box(modifier = Modifier.size(12.dp).clip(CircleShape).background(chipCol))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(st.label, color = DanteText, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                EditorTool.TRANSITION -> {
+                    val targetClipId = state.pendingTransitionClipId ?: selected?.id
+                    val targetClip = state.clips.firstOrNull { it.id == targetClipId }
+                    if (targetClip == null) {
+                        Text("Pilih klip atau ketuk ikon transisi di antara 2 klip.", color = DanteMuted)
+                    } else {
+                        val trStudio = TimelineEngine.parseStudio(targetClip)
+                        Text("Klip: ${targetClip.name}", style = MaterialTheme.typography.labelMedium, color = DanteCyan)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(TransitionKind.entries) { kind ->
+                                FilterChip(
+                                    selected = trStudio.transitionKind == kind,
+                                    onClick = { onSetTransition(targetClip.id, kind, trStudio.transitionDurationUs) },
+                                    label = { Text(kind.labelId) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DanteCyan,
+                                        selectedLabelColor = DanteOnCyan,
+                                        containerColor = DanteSurfaceAlt,
+                                        labelColor = DanteText,
+                                    ),
+                                )
+                            }
+                        }
+                        DanteLabeledSlider(
+                            label = "Durasi Transisi",
+                            valueText = String.format(Locale.US, "%.2fd", trStudio.transitionDurationUs / 1_000_000f),
+                            value = trStudio.transitionDurationUs / 1_000_000f,
+                            valueRange = 0.2f..1.5f,
+                            onValueChange = { secs ->
+                                onSetTransition(targetClip.id, trStudio.transitionKind, (secs * 1_000_000L).toLong())
+                            },
+                        )
+                    }
+                }
+
+                EditorTool.RATIO -> {
+                    val project = state.project
+                    val currentFps = project?.fpsNum ?: 30
+                    Text("Rasio Kanvas", style = MaterialTheme.typography.titleMedium, color = DanteText)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AspectPreset.entries.forEach { preset ->
+                            val isSelected = project != null && project.width == preset.width && project.height == preset.height
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onUpdateAspectFps(preset, currentFps) },
+                                label = { Text(preset.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = DanteCyan,
+                                    selectedLabelColor = DanteOnCyan,
+                                    containerColor = DanteSurfaceAlt,
+                                    labelColor = DanteText,
+                                ),
+                            )
+                        }
+                    }
+                    Text("Frame Rate Proyek", style = MaterialTheme.typography.titleMedium, color = DanteText)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(24, 30, 60).forEach { fps ->
+                            FilterChip(
+                                selected = currentFps == fps,
+                                onClick = {
+                                    val aspect = AspectPreset.entries.firstOrNull {
+                                        project != null && it.width == project.width && it.height == project.height
+                                    } ?: AspectPreset.RATIO_9_16
+                                    onUpdateAspectFps(aspect, fps)
+                                },
+                                label = { Text("${fps}fps") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = DanteCyan,
+                                    selectedLabelColor = DanteOnCyan,
+                                    containerColor = DanteSurfaceAlt,
+                                    labelColor = DanteText,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                EditorTool.VOICEOVER -> {
+                    VoiceOverRecorderPane(onRecorded = onVoiceOverFinished)
+                }
+
+                EditorTool.EXPORT -> {
+                    ExportPane(
+                        durationUs = state.durationUs,
+                        exportState = exportState,
+                        onStart = onStartExport,
+                        onCancel = onCancelExport,
+                        onReset = onResetExport,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceOverRecorderPane(onRecorded: (File, Long) -> Unit) {
+    val context = LocalContext.current
+    val recorder = remember { VoiceOverRecorder(context) }
+    var isRecording by remember { mutableStateOf(false) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    var permissionMessage by remember { mutableStateOf<String?>(null) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            permissionMessage = null
+            runCatching {
+                recorder.start()
+                elapsedSec = 0
+                isRecording = true
+            }.onFailure {
+                permissionMessage = "Gagal membuka mikrofon: ${it.message}"
+            }
+        } else {
+            permissionMessage = "Izin mikrofon diperlukan untuk merekam voice-over."
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            delay(1000L)
+            elapsedSec += 1
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { recorder.stopAndDiscard() }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = if (isRecording) "Merekam: ${String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)}" else "Siap Merekam Voice-Over",
+            style = MaterialTheme.typography.titleLarge,
+            color = if (isRecording) DanteDanger else DanteText,
+        )
+        Text(
+            text = "Kontrol penuh Mulai/Berhenti (menggantikan batas 2,5 detik sebelumnya).",
+            style = MaterialTheme.typography.bodyMedium,
+            color = DanteMuted,
+        )
+        Button(
+            onClick = {
+                if (isRecording) {
+                    val result = recorder.stop()
+                    isRecording = false
+                    if (result != null) onRecorded(result.first, result.second)
+                } else {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        runCatching {
+                            recorder.start()
+                            elapsedSec = 0
+                            isRecording = true
+                        }.onFailure { permissionMessage = "Gagal membuka mikrofon." }
+                    } else {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isRecording) DanteDanger else DanteCyan,
+                contentColor = DanteOnCyan,
+            ),
+            shape = CircleShape,
+            modifier = Modifier.height(56.dp),
+        ) {
+            Icon(if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(if (isRecording) "Berhenti & Simpan" else "Mulai Rekam", fontWeight = FontWeight.Bold)
+        }
+        permissionMessage?.let {
+            Text(it, color = DanteDanger, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@UnstableApi
+@Composable
+private fun ExportPane(
+    durationUs: Long,
+    exportState: ExportState,
+    onStart: (Int, Int, ExportQuality) -> Unit,
+    onCancel: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val context = LocalContext.current
+    var resolution by remember { mutableIntStateOf(1080) }
+    var fps by remember { mutableIntStateOf(30) }
+    var quality by remember { mutableStateOf(ExportQuality.TINGGI) }
+    var pendingExportParams by remember { mutableStateOf<Triple<Int, Int, ExportQuality>?>(null) }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        val pending = pendingExportParams
+        pendingExportParams = null
+        if (pending != null) {
+            onStart(pending.first, pending.second, pending.third)
+        }
+    }
+    val estBytes = remember(durationUs, quality) {
+        TimelineEngine.estimateExportBytes(durationUs, quality.bitrateBps)
+    }
+
+    when (exportState) {
+        is ExportState.Running -> {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(exportState.statusText, style = MaterialTheme.typography.titleMedium, color = DanteText)
+                LinearProgressIndicator(
+                    progress = { exportState.progress.coerceIn(0f, 1f) },
+                    color = DanteCyan,
+                    trackColor = DanteLine,
+                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                )
+                OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Text("Batalkan Ekspor", color = DanteDanger)
+                }
+            }
+        }
+
+        is ExportState.Completed -> {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = DanteSnapGreen, modifier = Modifier.size(44.dp))
+                Text("Ekspor Berhasil!", style = MaterialTheme.typography.titleLarge, color = DanteText)
+                Text(
+                    text = if (exportState.galleryUri != null) "Video disimpan ke Movies/DanteCut." else "File disimpan di penyimpanan lokal aplikasi.",
+                    color = DanteMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Button(onClick = onReset, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Text("Ekspor Lagi")
+                }
+            }
+        }
+
+        is ExportState.Failed -> {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Ekspor Gagal", style = MaterialTheme.typography.titleMedium, color = DanteDanger)
+                Text(exportState.error, style = MaterialTheme.typography.bodyMedium, color = DanteMuted)
+                Button(onClick = onReset, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Text("Coba Lagi")
+                }
+            }
+        }
+
+        else -> {
+            Text("Resolusi", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(480 to "480p", 720 to "720p", 1080 to "1080p").forEach { (value, label) ->
+                    FilterChip(
+                        selected = resolution == value,
+                        onClick = { resolution = value },
+                        label = { Text(label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DanteCyan,
+                            selectedLabelColor = DanteOnCyan,
+                            containerColor = DanteSurfaceAlt,
+                            labelColor = DanteText,
+                        ),
+                    )
+                }
+            }
+            Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(24, 30, 60).forEach { value ->
+                    FilterChip(
+                        selected = fps == value,
+                        onClick = { fps = value },
+                        label = { Text("${value}fps") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DanteCyan,
+                            selectedLabelColor = DanteOnCyan,
+                            containerColor = DanteSurfaceAlt,
+                            labelColor = DanteText,
+                        ),
+                    )
+                }
+            }
+            Text("Kualitas Bitrate", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ExportQuality.entries) { q ->
+                    FilterChip(
+                        selected = quality == q,
+                        onClick = { quality = q },
+                        label = { Text(q.labelId) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DanteCyan,
+                            selectedLabelColor = DanteOnCyan,
+                            containerColor = DanteSurfaceAlt,
+                            labelColor = DanteText,
+                        ),
+                    )
+                }
+            }
+            Text(
+                text = "Estimasi ukuran: ${TimelineEngine.formatFileSize(estBytes)} • Tanpa watermark",
+                style = MaterialTheme.typography.labelSmall,
+                color = DanteCyan,
+            )
+            Button(
+                onClick = {
+                    val needsNotifPrompt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    if (needsNotifPrompt) {
+                        pendingExportParams = Triple(resolution, fps, quality)
+                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        onStart(resolution, fps, quality)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("start_export_button"),
+            ) {
+                Text("Mulai Ekspor MP4", fontWeight = FontWeight.ExtraBold)
+            }
+        }
+    }
+}
