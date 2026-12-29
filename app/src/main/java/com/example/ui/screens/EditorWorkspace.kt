@@ -20,16 +20,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Diamond
@@ -61,6 +66,7 @@ import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -74,9 +80,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -320,6 +329,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     LaunchedEffect(mediaIdsKey) {
         val assets = state.clips
             .mapNotNull { it.mediaAssetId?.let { id -> state.mediaById[id] } }
+            .filter { MediaKind.fromName(it.kind) != MediaKind.IMAGE }
             .distinctBy { it.id }
         for (asset in assets) {
             if (viewModel.repo.extractWaveformPeaks(asset)) {
@@ -328,8 +338,15 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
         }
     }
 
-    // Bind active video clip to primary ExoPlayer (diff-checked inside DantePreviewEngine!)
-    LaunchedEffect(activeVideoClip?.id, activeVideoClip?.studioJson, activeVideoClip?.volume, activeVideoClip?.speed, activeVideoClip?.opacity, activeTrackMuted, state.isPlaying, state.playheadUs / 50_000L) {
+    // Bind active video clip to primary ExoPlayer (avoids 50ms effect churn during steady playback)
+    val mainPlayheadBucket = if (state.isPlaying && !activeStudio.speedCurveEnabled) {
+        0L
+    } else if (state.isPlaying) {
+        state.playheadUs / 120_000L
+    } else {
+        state.playheadUs / 50_000L
+    }
+    LaunchedEffect(activeVideoClip?.id, activeVideoClip?.studioJson, activeVideoClip?.volume, activeVideoClip?.speed, activeVideoClip?.opacity, activeTrackMuted, state.isPlaying, mainPlayheadBucket) {
         val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
         if (isVideo && activeVideoClip != null) {
             val sourceSeek = TimelineEngine.sourceTimeUs(activeVideoClip, state.playheadUs)
@@ -348,8 +365,9 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     }
 
     // Bind ALL active audio tracks simultaneously (up to 6 synchronized tracks!)
-    val audioBindKey = remember(activeAudioClips, state.tracks, state.isPlaying, state.playheadUs / 50_000L) {
-        activeAudioClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}" } + "|${state.isPlaying}|${state.playheadUs / 50_000L}"
+    val audioPlayheadBucket = if (state.isPlaying) 0L else state.playheadUs / 60_000L
+    val audioBindKey = remember(activeAudioClips, state.tracks, state.isPlaying, audioPlayheadBucket) {
+        activeAudioClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}" } + "|${state.isPlaying}|$audioPlayheadBucket"
     }
     LaunchedEffect(audioBindKey) {
         val specs = activeAudioClips.mapNotNull { clip ->
@@ -368,8 +386,9 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     }
 
     // Bind ALL active video overlay (PiP) clips with live Chroma Key!
-    val overlayBindKey = remember(activeOverlayClips, state.tracks, state.isPlaying, state.playheadUs / 50_000L) {
-        activeOverlayClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}|${it.opacity}" } + "|${state.isPlaying}|${state.playheadUs / 50_000L}"
+    val overlayPlayheadBucket = if (state.isPlaying) 0L else state.playheadUs / 60_000L
+    val overlayBindKey = remember(activeOverlayClips, state.tracks, state.isPlaying, overlayPlayheadBucket) {
+        activeOverlayClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}|${it.opacity}" } + "|${state.isPlaying}|$overlayPlayheadBucket"
     }
     LaunchedEffect(overlayBindKey) {
         val specs = activeOverlayClips.mapNotNull { clip ->
@@ -425,7 +444,11 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .windowInsetsPadding(
+                            WindowInsets.statusBars.union(
+                                WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
+                        )
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -583,73 +606,90 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                         )
                     }
 
-                    // Active Video & Photo PiP Overlays with live Chroma Key + multi-property keyframes!
+                    // Active Video & Photo PiP Overlays with keyed TextureView, smooth drag, & downsampled Chroma Key!
                     activeOverlayClips.forEach { ovClip ->
                         val ovAsset = ovClip.mediaAssetId?.let { state.mediaById[it] } ?: return@forEach
-                        val os = TimelineEngine.parseStudio(ovClip)
-                        val ovLocalUs = (state.playheadUs - ovClip.startUs).coerceAtLeast(0L)
-                        val ovPosX = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posX", ovLocalUs, os.posX)
-                        val ovPosY = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posY", ovLocalUs, os.posY)
-                        val ovScale = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "scale", ovLocalUs, os.scaleX)
-                        val ovRot = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "rotation", ovLocalUs, os.rotation)
-                        val ovAlpha = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "opacity", ovLocalUs, ovClip.opacity).coerceIn(0f, 1f)
-                        val isSelected = ovClip.id == state.selectedClipId
-                        val boxW = (canvasW * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
-                        val boxH = (canvasH * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
-                        val offsetX = (ovPosX * canvasW - boxW / 2f).roundToInt()
-                        val offsetY = (ovPosY * canvasH - boxH / 2f).roundToInt()
-                        val isOvVideo = MediaKind.fromName(ovAsset.kind) == MediaKind.VIDEO
+                        key(ovClip.id) {
+                            val os = remember(ovClip.studioJson) { TimelineEngine.parseStudio(ovClip) }
+                            val latestPosX by rememberUpdatedState(os.posX)
+                            val latestPosY by rememberUpdatedState(os.posY)
+                            var dragDeltaX by remember { mutableFloatStateOf(0f) }
+                            var dragDeltaY by remember { mutableFloatStateOf(0f) }
 
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(offsetX, offsetY) }
-                                .size(
-                                    width = with(androidx.compose.ui.platform.LocalDensity.current) { boxW.toDp() },
-                                    height = with(androidx.compose.ui.platform.LocalDensity.current) { boxH.toDp() },
-                                )
-                                .graphicsLayer {
-                                    rotationZ = ovRot
-                                    scaleX = if (os.flipH) -1f else 1f
-                                    scaleY = if (os.flipV) -1f else 1f
-                                }
-                                .alpha(ovAlpha)
-                                .border(
-                                    width = if (isSelected) 2.dp else 0.dp,
-                                    color = if (isSelected) DanteCyan else Color.Transparent,
-                                    shape = RoundedCornerShape(4.dp),
-                                )
-                                .pointerInput(ovClip.id) {
-                                    detectDragGestures { change, drag ->
-                                        change.consume()
-                                        val nextX = (os.posX + drag.x / canvasW).coerceIn(0.05f, 0.95f)
-                                        val nextY = (os.posY + drag.y / canvasH).coerceIn(0.05f, 0.95f)
-                                        viewModel.moveOverlayClip(ovClip.id, nextX, nextY)
+                            val ovLocalUs = (state.playheadUs - ovClip.startUs).coerceAtLeast(0L)
+                            val ovPosX = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posX", ovLocalUs, os.posX)
+                            val ovPosY = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "posY", ovLocalUs, os.posY)
+                            val ovScale = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "scale", ovLocalUs, os.scaleX)
+                            val ovRot = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "rotation", ovLocalUs, os.rotation)
+                            val ovAlpha = TimelineEngine.evaluateKeyframeProperty(state.keyframes, ovClip.id, "opacity", ovLocalUs, ovClip.opacity).coerceIn(0f, 1f)
+                            val isSelected = ovClip.id == state.selectedClipId
+                            val boxW = (canvasW * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
+                            val boxH = (canvasH * ovScale.coerceIn(0.2f, 2.2f)).roundToInt().coerceAtLeast(48)
+                            val offsetX = (ovPosX * canvasW - boxW / 2f + dragDeltaX).roundToInt()
+                            val offsetY = (ovPosY * canvasH - boxH / 2f + dragDeltaY).roundToInt()
+                            val isOvVideo = MediaKind.fromName(ovAsset.kind) == MediaKind.VIDEO
+
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(offsetX, offsetY) }
+                                    .size(
+                                        width = with(androidx.compose.ui.platform.LocalDensity.current) { boxW.toDp() },
+                                        height = with(androidx.compose.ui.platform.LocalDensity.current) { boxH.toDp() },
+                                    )
+                                    .graphicsLayer {
+                                        rotationZ = ovRot
+                                        scaleX = if (os.flipH) -1f else 1f
+                                        scaleY = if (os.flipV) -1f else 1f
                                     }
-                                }
-                                .clickable { viewModel.selectClip(ovClip.id) },
-                        ) {
-                            if (isOvVideo) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        TextureView(ctx).apply {
-                                            isOpaque = false
-                                            previewEngine.attachOverlayTexture(ovClip.id, this)
+                                    .alpha(ovAlpha)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 0.dp,
+                                        color = if (isSelected) DanteCyan else Color.Transparent,
+                                        shape = RoundedCornerShape(4.dp),
+                                    )
+                                    .pointerInput(ovClip.id, canvasW, canvasH) {
+                                        detectDragGestures(
+                                            onDragEnd = {
+                                                val nextX = (latestPosX + dragDeltaX / canvasW).coerceIn(0.05f, 0.95f)
+                                                val nextY = (latestPosY + dragDeltaY / canvasH).coerceIn(0.05f, 0.95f)
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                                viewModel.moveOverlayClip(ovClip.id, nextX, nextY)
+                                            },
+                                            onDragCancel = {
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                            },
+                                        ) { change, drag ->
+                                            change.consume()
+                                            dragDeltaX += drag.x
+                                            dragDeltaY += drag.y
                                         }
-                                    },
-                                    update = { tv ->
-                                        tv.isOpaque = false
-                                        previewEngine.attachOverlayTexture(ovClip.id, tv)
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                            } else if (os.chromaEnabled) {
-                                var keyedBitmap by remember { mutableStateOf<Bitmap?>(null) }
-                                val chromaKeySig = "${ovAsset.uri}|${os.chromaColorHex}|${os.chromaSimilarity}|${os.chromaSmoothness}|${os.chromaSpill}"
-                                LaunchedEffect(chromaKeySig) {
-                                    keyedBitmap = withContext(Dispatchers.Default) {
-                                        runCatching {
-                                            context.contentResolver.openInputStream(Uri.parse(ovAsset.uri))?.use { stream ->
-                                                val raw = BitmapFactory.decodeStream(stream) ?: return@use null
+                                    }
+                                    .clickable { viewModel.selectClip(ovClip.id) },
+                            ) {
+                                if (isOvVideo) {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            TextureView(ctx).apply {
+                                                isOpaque = false
+                                                previewEngine.attachOverlayTexture(ovClip.id, this)
+                                            }
+                                        },
+                                        update = { tv ->
+                                            previewEngine.attachOverlayTexture(ovClip.id, tv)
+                                        },
+                                        onRelease = { tv ->
+                                            previewEngine.detachOverlayTexture(ovClip.id, tv)
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else if (os.chromaEnabled) {
+                                    var keyedBitmap by remember(ovClip.id) { mutableStateOf<Bitmap?>(null) }
+                                    val chromaKeySig = "${ovAsset.uri}|${os.chromaColorHex}|${os.chromaSimilarity}|${os.chromaSmoothness}|${os.chromaSpill}"
+                                    LaunchedEffect(chromaKeySig) {
+                                        keyedBitmap = withContext(Dispatchers.Default) {
+                                            decodeDownsampledBitmap(context, ovAsset.uri, maxDimPx = 1080)?.let { raw ->
                                                 val result = DanteChromaKeyEffect.applyToBitmap(
                                                     src = raw,
                                                     keyColorHex = os.chromaColorHex,
@@ -660,17 +700,24 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                                 if (raw !== result && !raw.isRecycled) raw.recycle()
                                                 result
                                             }
-                                        }.getOrNull()
+                                        }
                                     }
-                                }
-                                val bmp = keyedBitmap
-                                if (bmp != null) {
-                                    Image(
-                                        bitmap = bmp.asImageBitmap(),
-                                        contentDescription = ovClip.name,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
+                                    val bmp = keyedBitmap
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = ovClip.name,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        AsyncImage(
+                                            model = ovAsset.uri,
+                                            contentDescription = ovClip.name,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
                                 } else {
                                     AsyncImage(
                                         model = ovAsset.uri,
@@ -679,13 +726,6 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
-                            } else {
-                                AsyncImage(
-                                    model = ovAsset.uri,
-                                    contentDescription = ovClip.name,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
                             }
                         }
                     }
@@ -763,7 +803,11 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                         onClick = { viewModel.setFullscreen(false) },
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .windowInsetsPadding(
+                                WindowInsets.statusBars.union(
+                                    WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start)
+                                )
+                            )
                             .padding(8.dp),
                     ) {
                         Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar layar penuh", tint = Color.White)
@@ -851,6 +895,10 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             onAddAllKeyframes = viewModel::addAllKeyframesAtPlayhead,
                             onDeleteKeyframe = viewModel::deleteKeyframe,
                             onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
+                            onTranscribeClipOffline = viewModel::transcribeSelectedClipOffline,
+                            onAddCaptionSegments = { segs, st -> viewModel.addCaptionSegments(segs, st, toastPrefix = "Dikte") },
+                            onImportSrt = viewModel::importSrtFile,
+                            onExportSrt = viewModel::exportCaptionsToSrt,
                             onStartExport = viewModel::startExport,
                             onCancelExport = viewModel::cancelExport,
                             onResetExport = viewModel::resetExportState,
@@ -928,6 +976,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                         DockItem("Filter", Icons.Rounded.FilterVintage) { viewModel.setActiveTool(EditorTool.FILTER) },
                         DockItem("Opasitas", Icons.Rounded.Opacity) { viewModel.setActiveTool(EditorTool.OPACITY) },
                         DockItem("Teks", Icons.Rounded.TextFields) { viewModel.setActiveTool(EditorTool.TEXT) },
+                        DockItem("Caption", Icons.Rounded.ClosedCaption) { viewModel.setActiveTool(EditorTool.CAPTION) },
                         DockItem("Stiker", Icons.Rounded.EmojiEmotions) { viewModel.setActiveTool(EditorTool.STICKER) },
                         DockItem("Transisi", Icons.Rounded.SwapHoriz) { viewModel.setActiveTool(EditorTool.TRANSITION) },
                         DockItem("Rekam", Icons.Rounded.Mic) { viewModel.setActiveTool(EditorTool.VOICEOVER) },
@@ -940,7 +989,11 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(DanteBg)
-                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars.union(
+                                WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                            )
+                        )
                         .padding(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -959,6 +1012,27 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             Text(item.label, style = MaterialTheme.typography.labelMedium, color = DanteMuted, maxLines = 1, fontSize = 11.sp)
                         }
                     }
+                }
+            }
+        }
+
+        if (isBusy) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = DanteSurface.copy(alpha = 0.94f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(top = 56.dp)
+                    .border(1.dp, DanteCyan.copy(alpha = 0.5f), RoundedCornerShape(999.dp)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(color = DanteCyan, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    Text("Memproses media…", style = MaterialTheme.typography.labelLarge, color = DanteText)
                 }
             }
         }
@@ -986,3 +1060,25 @@ private data class TransitionVisual(
 private fun audioTrackLauncherFallback(launch: (Array<String>) -> Unit) {
     launch(arrayOf("audio/*"))
 }
+
+private fun decodeDownsampledBitmap(
+    context: android.content.Context,
+    uriString: String,
+    maxDimPx: Int,
+): Bitmap? = runCatching {
+    val uri = Uri.parse(uriString)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) return@runCatching null
+    var sample = 1
+    while ((w / sample) > maxDimPx || (h / sample) > maxDimPx) {
+        sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+}.getOrNull()

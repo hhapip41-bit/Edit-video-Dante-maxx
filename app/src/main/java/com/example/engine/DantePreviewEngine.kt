@@ -5,8 +5,11 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.audio.AudioProcessor
@@ -23,6 +26,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import com.example.data.db.ClipEntity
 import com.example.data.model.StudioParams
 import com.example.domain.TimelineEngine
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -59,28 +63,32 @@ private class ManagedOverlaySlot(
     var uri: String? = null,
     var lastAudioSig: String = "",
     var lastEffectSig: String = "",
+    var hasActiveEffects: Boolean = false,
+    var attachedTextureRef: WeakReference<TextureView>? = null,
 )
 
 /**
  * Multi-track synchronized Media3 ExoPlayer engine:
- * - Single persistent master-clock player for the primary video track.
+ * - Single persistent master-clock player for the primary video track (sole audio-focus owner).
  * - Dynamic pool (up to 6 simultaneous tracks) for BGM / voice-over / SFX audio tracks.
- * - Dynamic pool (up to 3 simultaneous layers) for video PiP overlays with live Chroma Key!
- * - Speed-curve aware playbackParameters updates for smooth speed ramps.
- * - Diff-checked OpenGL color/transform/chroma effects to prevent pipeline rebuilds.
+ * - Dynamic pool (up to 3 simultaneous layers) for video PiP overlays with live Chroma Key.
+ * - Prevents TextureView rebind loops, avoids spinning up GL effect pipelines when unused,
+ *   and enables MediaCodec decoder fallback across Android 10-17 hardware decoders.
  */
 @UnstableApi
 class DantePreviewEngine(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     val eqProcessor = DanteEqualizerAudioProcessor()
-    val player: ExoPlayer = buildPlayer(eqProcessor)
+    val player: ExoPlayer = buildPlayer(eqProcessor, isMaster = true)
 
     private val audioSlots = linkedMapOf<String, ManagedAudioSlot>()
     private val overlaySlots = linkedMapOf<String, ManagedOverlaySlot>()
+    private val pendingOverlayTextures = mutableMapOf<String, WeakReference<TextureView>>()
 
     private var currentClipId: String? = null
     private var currentUri: String? = null
     private var lastEffectSignature: String = ""
+    private var mainHasActiveEffects: Boolean = false
     private var lastAudioSignature: String = ""
     private var activeClip: ClipEntity? = null
     private var activeSpeed: Float = 1f
@@ -93,6 +101,11 @@ class DantePreviewEngine(private val context: Context) {
                 onEndedCallback?.invoke()
             }
         }
+
+        override fun onPlayerError(error: PlaybackException) {
+            // Avoid wedging the master clock if a clip codec fails on older Android hardware.
+            runCatching { player.pause() }
+        }
     }
 
     init {
@@ -103,7 +116,7 @@ class DantePreviewEngine(private val context: Context) {
         onEndedCallback = callback
     }
 
-    private fun buildPlayer(eq: DanteEqualizerAudioProcessor): ExoPlayer {
+    private fun buildPlayer(eq: DanteEqualizerAudioProcessor, isMaster: Boolean): ExoPlayer {
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -114,8 +127,25 @@ class DantePreviewEngine(private val context: Context) {
                     .setAudioProcessors(arrayOf<AudioProcessor>(eq))
                     .build()
             }
-        }
-        return ExoPlayer.Builder(context, renderersFactory).build()
+        }.setEnableDecoderFallback(true)
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        return ExoPlayer.Builder(context, renderersFactory)
+            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ isMaster)
+            .build()
+            .apply {
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (!isMaster) {
+                            runCatching { pause() }
+                        }
+                    }
+                })
+            }
     }
 
     fun bindClip(
@@ -132,8 +162,11 @@ class DantePreviewEngine(private val context: Context) {
                 currentUri = null
                 currentClipId = null
                 activeClip = null
-                player.pause()
-                player.clearMediaItems()
+                lastEffectSignature = ""
+                runCatching {
+                    player.pause()
+                    player.clearMediaItems()
+                }
             }
             return
         }
@@ -155,12 +188,14 @@ class DantePreviewEngine(private val context: Context) {
                         .build()
                 )
                 .build()
-            player.setMediaItem(item, (sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
-            player.prepare()
+            runCatching {
+                player.setMediaItem(item, (sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
+                player.prepare()
+            }
             lastEffectSignature = ""
         } else if (!isPlaying) {
             val relMs = (sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
-            if (abs(player.currentPosition - relMs) > 40L) {
+            if (abs(player.currentPosition - relMs) > 45L) {
                 player.seekTo(relMs)
             }
         }
@@ -174,26 +209,27 @@ class DantePreviewEngine(private val context: Context) {
     }
 
     /**
-     * Synchronizes ALL active unmuted/muted audio tracks simultaneously (up to 6 tracks).
+     * Synchronizes ALL active audio tracks simultaneously (up to 6 tracks) without fighting for audio focus.
      */
     fun bindAudioClips(specs: List<AudioPreviewSpec>, playheadUs: Long, isPlaying: Boolean) {
         val limited = specs.take(MAX_AUDIO_SLOTS)
         val activeKeys = limited.map { it.trackId }.toSet()
 
-        // Pause inactive slots without destroying their decoder pool unless exceeding limit
         for ((trackId, slot) in audioSlots) {
             if (trackId !in activeKeys && slot.uri != null) {
                 slot.uri = null
                 slot.clipId = null
-                slot.player.pause()
-                slot.player.clearMediaItems()
+                runCatching {
+                    slot.player.pause()
+                    slot.player.clearMediaItems()
+                }
             }
         }
 
         for (spec in limited) {
             val slot = audioSlots.getOrPut(spec.trackId) {
                 val eq = DanteEqualizerAudioProcessor()
-                ManagedAudioSlot(eq, buildPlayer(eq))
+                ManagedAudioSlot(eq, buildPlayer(eq, isMaster = false))
             }
             val clip = spec.clip
             val uriChanged = spec.uriString != slot.uri
@@ -212,12 +248,14 @@ class DantePreviewEngine(private val context: Context) {
                             .build()
                     )
                     .build()
-                slot.player.setMediaItem(item, (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
-                slot.player.prepare()
+                runCatching {
+                    slot.player.setMediaItem(item, (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
+                    slot.player.prepare()
+                }
                 slot.lastSig = ""
             } else if (!isPlaying) {
                 val relMs = (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
-                if (abs(slot.player.currentPosition - relMs) > 60L) {
+                if (abs(slot.player.currentPosition - relMs) > 65L) {
                     slot.player.seekTo(relMs)
                 }
             }
@@ -240,30 +278,41 @@ class DantePreviewEngine(private val context: Context) {
             slot.player.playWhenReady = isPlaying
         }
 
-        // Release surplus idle slots if track count shrinks
         if (audioSlots.size > MAX_AUDIO_SLOTS) {
             val toRemove = audioSlots.keys.filter { it !in activeKeys }
             for (key in toRemove) {
-                audioSlots.remove(key)?.player?.release()
+                audioSlots.remove(key)?.let { runCatching { it.player.release() } }
             }
         }
     }
 
     /**
-     * Returns/creates a persistent ExoPlayer bound to a video overlay clip so Compose TextureView
-     * can render synchronized PiP video with live OpenGL Chroma Key on top of the main stage.
+     * Attaches a TextureView to an overlay slot ONLY when the view reference actually changes,
+     * preventing MediaCodec surface teardown loops during playback or drag gestures.
+     * Buffers the reference if Compose mounts TextureView before bindOverlayVideoClips runs.
      */
-    fun getOverlayPlayer(clipId: String): ExoPlayer {
-        val slot = overlaySlots.getOrPut(clipId) {
-            val eq = DanteEqualizerAudioProcessor()
-            ManagedOverlaySlot(eq, buildPlayer(eq))
+    fun attachOverlayTexture(clipId: String, textureView: TextureView) {
+        val slot = overlaySlots[clipId]
+        if (slot == null) {
+            pendingOverlayTextures[clipId] = WeakReference(textureView)
+            return
         }
-        return slot.player
+        pendingOverlayTextures.remove(clipId)
+        val current = slot.attachedTextureRef?.get()
+        if (current === textureView) return
+        slot.attachedTextureRef = WeakReference(textureView)
+        runCatching { slot.player.setVideoTextureView(textureView) }
     }
 
-    fun attachOverlayTexture(clipId: String, textureView: TextureView) {
+    fun detachOverlayTexture(clipId: String, textureView: TextureView) {
+        if (pendingOverlayTextures[clipId]?.get() === textureView) {
+            pendingOverlayTextures.remove(clipId)
+        }
         val slot = overlaySlots[clipId] ?: return
-        slot.player.setVideoTextureView(textureView)
+        if (slot.attachedTextureRef?.get() === textureView) {
+            slot.attachedTextureRef = null
+            runCatching { slot.player.clearVideoTextureView(textureView) }
+        }
     }
 
     fun bindOverlayVideoClips(specs: List<OverlayVideoPreviewSpec>, playheadUs: Long, isPlaying: Boolean) {
@@ -272,15 +321,32 @@ class DantePreviewEngine(private val context: Context) {
 
         val staleIds = overlaySlots.keys.filter { it !in activeIds }
         for (staleId in staleIds) {
-            overlaySlots.remove(staleId)?.player?.release()
+            overlaySlots.remove(staleId)?.let { slot ->
+                val tv = slot.attachedTextureRef?.get()
+                slot.attachedTextureRef = null
+                runCatching {
+                    if (tv != null) slot.player.clearVideoTextureView(tv)
+                    slot.player.pause()
+                    slot.player.release()
+                }
+            }
+            pendingOverlayTextures.remove(staleId)
         }
 
         for (spec in limited) {
             val clip = spec.clip
             val slot = overlaySlots.getOrPut(clip.id) {
                 val eq = DanteEqualizerAudioProcessor()
-                ManagedOverlaySlot(eq, buildPlayer(eq))
+                ManagedOverlaySlot(eq, buildPlayer(eq, isMaster = false))
             }
+
+            // Attach pending TextureView if Compose mounted it before this slot was created.
+            val pendingTv = pendingOverlayTextures.remove(clip.id)?.get()
+            if (pendingTv != null && slot.attachedTextureRef?.get() !== pendingTv) {
+                slot.attachedTextureRef = WeakReference(pendingTv)
+                runCatching { slot.player.setVideoTextureView(pendingTv) }
+            }
+
             val uriChanged = spec.uriString != slot.uri || clip.id != slot.clipId
             if (uriChanged) {
                 slot.uri = spec.uriString
@@ -295,12 +361,14 @@ class DantePreviewEngine(private val context: Context) {
                             .build()
                     )
                     .build()
-                slot.player.setMediaItem(item, (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
-                slot.player.prepare()
+                runCatching {
+                    slot.player.setMediaItem(item, (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L)
+                    slot.player.prepare()
+                }
                 slot.lastEffectSig = ""
             } else if (!isPlaying) {
                 val relMs = (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
-                if (abs(slot.player.currentPosition - relMs) > 60L) {
+                if (abs(slot.player.currentPosition - relMs) > 65L) {
                     slot.player.seekTo(relMs)
                 }
             }
@@ -321,11 +389,16 @@ class DantePreviewEngine(private val context: Context) {
                 slot.eqProcessor.setBandsDb(spec.studio.eqBandsDb.toFloatArray())
             }
 
-            val fxList = buildColorAndChromaEffects(spec.studio, isOverlay = true)
+            // Only invoke Media3 setVideoEffects when effects are actually used (or clearing prior effects)
+            // to avoid spinning up a heavy OpenGL pipeline for plain video overlays!
             val fxSig = fxSignature(spec.studio, includeTransform = false)
             if (fxSig != slot.lastEffectSig) {
                 slot.lastEffectSig = fxSig
-                slot.player.setVideoEffects(fxList)
+                val fxList = buildColorAndChromaEffects(spec.studio, isOverlay = true)
+                if (fxList.isNotEmpty() || slot.hasActiveEffects) {
+                    slot.hasActiveEffects = fxList.isNotEmpty()
+                    runCatching { slot.player.setVideoEffects(fxList) }
+                }
             }
             slot.player.playWhenReady = isPlaying
         }
@@ -429,16 +502,27 @@ class DantePreviewEngine(private val context: Context) {
         if (clip.opacity < 0.995f) {
             effects += AlphaScale(clip.opacity.coerceIn(0.05f, 1f))
         }
-        player.setVideoEffects(effects)
+        if (effects.isNotEmpty() || mainHasActiveEffects) {
+            mainHasActiveEffects = effects.isNotEmpty()
+            runCatching { player.setVideoEffects(effects) }
+        }
     }
 
     fun release() {
         mainHandler.removeCallbacksAndMessages(null)
+        pendingOverlayTextures.clear()
         player.removeListener(listener)
-        player.release()
-        audioSlots.values.forEach { it.player.release() }
+        runCatching { player.release() }
+        audioSlots.values.forEach { runCatching { it.player.release() } }
         audioSlots.clear()
-        overlaySlots.values.forEach { it.player.release() }
+        overlaySlots.values.forEach { slot ->
+            val tv = slot.attachedTextureRef?.get()
+            slot.attachedTextureRef = null
+            runCatching {
+                if (tv != null) slot.player.clearVideoTextureView(tv)
+                slot.player.release()
+            }
+        }
         overlaySlots.clear()
     }
 

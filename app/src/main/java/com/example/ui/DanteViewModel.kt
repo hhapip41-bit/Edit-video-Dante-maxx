@@ -31,11 +31,16 @@ import com.example.data.model.TransitionKind
 import com.example.data.repo.DanteRepository
 import com.example.data.repo.UserSettings
 import com.example.domain.TimelineEngine
+import com.example.engine.CaptionLanguage
+import com.example.engine.CaptionSegment
+import com.example.engine.CaptionStyle
+import com.example.engine.DanteAutoCaptionEngine
 import com.example.engine.DanteBackgroundRemover
 import com.example.engine.DanteExportEngine
 import com.example.engine.DanteExportService
 import com.example.engine.ExportRequestSpec
 import com.example.engine.ExportState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +50,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -58,6 +64,7 @@ enum class EditorTool(val label: String) {
     CHROMA("Chroma Key"),
     OPACITY("Opasitas"),
     KEYFRAME("Keyframe"),
+    CAPTION("Caption"),
     TEXT("Teks"),
     STICKER("Stiker"),
     TRANSITION("Transisi"),
@@ -92,6 +99,7 @@ data class EditorUiState(
     val toastMessage: String? = null,
     val fullscreenPreview: Boolean = false,
     val pendingTransitionClipId: String? = null,
+    val captionStatus: String? = null,
 ) {
     val selectedClip: ClipEntity?
         get() = clips.firstOrNull { it.id == selectedClipId }
@@ -253,6 +261,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     showToast("File tidak dapat dibaca dari perangkat.")
                     return@launch
                 }
+                var firstNewVideoId: String? = null
                 mutateTimeline(pushHistory = true) { state ->
                     val nextMedia = state.mediaById + assets.associateBy { it.id }
                     var tracks = state.tracks
@@ -280,8 +289,10 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                             )
                             audioEnd += asset.durationUs
                         } else {
+                            val newId = UUID.randomUUID().toString()
+                            if (firstNewVideoId == null) firstNewVideoId = newId
                             clips = clips + ClipEntity(
-                                id = UUID.randomUUID().toString(),
+                                id = newId,
                                 trackId = videoTrack.id,
                                 mediaAssetId = asset.id,
                                 name = asset.displayName,
@@ -293,8 +304,16 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                             videoEnd += asset.durationUs
                         }
                     }
-                    state.copy(tracks = tracks, clips = clips, mediaById = nextMedia)
+                    state.copy(
+                        tracks = tracks,
+                        clips = clips,
+                        mediaById = nextMedia,
+                        selectedClipId = firstNewVideoId ?: state.selectedClipId,
+                    )
                 }
+                showToast("${assets.size} media ditambahkan ke timeline.")
+            } catch (e: Exception) {
+                showToast("Gagal menambahkan video/media: ${e.message ?: "kesalahan tidak diketahui"}")
             } finally {
                 _isBusy.value = false
             }
@@ -357,6 +376,8 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 showToast("${assets.size} overlay PiP ditambahkan di playhead.")
+            } catch (e: Exception) {
+                showToast("Gagal menambahkan overlay: ${e.message ?: "kesalahan tidak diketahui"}")
             } finally {
                 _isBusy.value = false
             }
@@ -782,6 +803,135 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 studioJson = StudioParams(textContent = content, textColorHex = colorHex, posX = 0.5f, posY = 0.3f).toJsonString(),
             )
             state.copy(tracks = tracks, clips = state.clips + newClip, selectedClipId = newClip.id)
+        }
+    }
+
+    fun transcribeSelectedClipOffline(language: CaptionLanguage, style: CaptionStyle) {
+        val state = _editor.value
+        val clip = state.selectedClip
+            ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+            ?: run {
+                showToast("Pilih klip video atau audio yang memiliki suara terlebih dahulu.")
+                return
+            }
+        val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: run {
+            showToast("Klip terpilih bukan video atau audio.")
+            return
+        }
+        if (MediaKind.fromName(asset.kind) == MediaKind.IMAGE) {
+            showToast("Klip foto tidak memiliki suara. Pilih klip video atau audio.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            _editor.update { it.copy(captionStatus = "Memulai transkripsi offline…") }
+            try {
+                val res = DanteAutoCaptionEngine.transcribeClipOffline(
+                    context = getApplication(),
+                    uriString = asset.uri,
+                    clipStartTimelineUs = clip.startUs,
+                    inUs = clip.inUs,
+                    outUs = clip.outUs,
+                    clipDurationUs = clip.durationUs,
+                    languageCode = language.code,
+                    onStatus = { status -> _editor.update { it.copy(captionStatus = status) } },
+                )
+                res.onSuccess { segments ->
+                    addCaptionSegments(segments, style, toastPrefix = "Auto-caption")
+                    _editor.update { it.copy(captionStatus = "Berhasil menambahkan ${segments.size} baris caption.") }
+                }.onFailure { err ->
+                    val msg = err.message ?: "Transkripsi offline gagal."
+                    _editor.update { it.copy(captionStatus = msg) }
+                    showToast(msg)
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun addCaptionSegments(
+        segments: List<CaptionSegment>,
+        style: CaptionStyle,
+        toastPrefix: String = "Caption",
+    ) {
+        val proj = _editor.value.project ?: return
+        if (segments.isEmpty()) return
+        mutateTimeline(pushHistory = true) { state ->
+            var tracks = state.tracks
+            val captionTrack = tracks.firstOrNull {
+                TrackKind.fromName(it.kind) == TrackKind.TEXT && it.name.equals("Caption", ignoreCase = true)
+            } ?: TrackEntity(
+                id = UUID.randomUUID().toString(),
+                projectId = proj.id,
+                kind = TrackKind.TEXT.name,
+                name = "Caption",
+                sortIndex = tracks.size,
+            ).also { tracks = tracks + it }
+
+            val newClips = segments.map { seg ->
+                val dur = (seg.endUs - seg.startUs).coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US)
+                ClipEntity(
+                    id = UUID.randomUUID().toString(),
+                    trackId = captionTrack.id,
+                    mediaAssetId = null,
+                    name = seg.text.take(22),
+                    startUs = seg.startUs.coerceAtLeast(0L),
+                    durationUs = dur,
+                    inUs = 0L,
+                    outUs = dur,
+                    studioJson = StudioParams(
+                        textContent = seg.text,
+                        textColorHex = style.textColorHex,
+                        textBgHex = style.bgHex,
+                        textSizeSp = style.sizeSp,
+                        posX = 0.5f,
+                        posY = style.posY,
+                    ).toJsonString(),
+                )
+            }
+            state.copy(
+                tracks = tracks,
+                clips = state.clips + newClips,
+                selectedClipId = newClips.firstOrNull()?.id ?: state.selectedClipId,
+            )
+        }
+        triggerLightHaptic()
+        showToast("$toastPrefix: ${segments.size} baris ditambahkan.")
+    }
+
+    fun importSrtFile(uri: Uri, style: CaptionStyle) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                }
+                val segments = DanteAutoCaptionEngine.parseSrt(raw)
+                if (segments.isEmpty()) {
+                    showToast("File .SRT kosong atau format waktu tidak valid.")
+                } else {
+                    addCaptionSegments(segments, style, toastPrefix = "Impor SRT")
+                    _editor.update { it.copy(captionStatus = "Impor selesai: ${segments.size} baris subtitle.") }
+                }
+            } catch (e: Exception) {
+                showToast("Gagal membaca file .SRT: ${e.message}")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun exportCaptionsToSrt(): String {
+        val state = _editor.value
+        val textTrackIds = state.tracks
+            .filter { TrackKind.fromName(it.kind) == TrackKind.TEXT }
+            .map { it.id }
+            .toSet()
+        val textClips = state.clips.filter { it.trackId in textTrackIds }
+        return DanteAutoCaptionEngine.exportSrt(textClips) { clip ->
+            TimelineEngine.parseStudio(clip).textContent
         }
     }
 

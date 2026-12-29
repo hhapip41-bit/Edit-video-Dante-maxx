@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -16,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,12 +35,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Diamond
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Flip
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RotateRight
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,6 +90,10 @@ import com.example.data.model.StickerItem
 import com.example.data.model.StudioParams
 import com.example.data.model.TransitionKind
 import com.example.domain.TimelineEngine
+import com.example.engine.CaptionLanguage
+import com.example.engine.CaptionSegment
+import com.example.engine.CaptionStyle
+import com.example.engine.DanteAutoCaptionEngine
 import com.example.engine.ExportState
 import com.example.engine.VoiceOverRecorder
 import com.example.ui.EditorTool
@@ -121,6 +136,10 @@ fun EditorToolSheet(
     onAddAllKeyframes: () -> Unit,
     onDeleteKeyframe: (String) -> Unit,
     onSeekKeyframe: (Long) -> Unit,
+    onTranscribeClipOffline: (CaptionLanguage, CaptionStyle) -> Unit,
+    onAddCaptionSegments: (List<CaptionSegment>, CaptionStyle) -> Unit,
+    onImportSrt: (Uri, CaptionStyle) -> Unit,
+    onExportSrt: () -> String,
     onStartExport: (resolution: Int, fps: Int, ExportQuality, ExportSpeedMode) -> Unit,
     onCancelExport: () -> Unit,
     onResetExport: () -> Unit,
@@ -161,6 +180,7 @@ fun EditorToolSheet(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -770,6 +790,17 @@ fun EditorToolSheet(
                     VoiceOverRecorderPane(onRecorded = onVoiceOverFinished)
                 }
 
+                EditorTool.CAPTION -> {
+                    CaptionPane(
+                        state = state,
+                        isBusy = isBusy,
+                        onTranscribeClipOffline = onTranscribeClipOffline,
+                        onAddCaptionSegments = onAddCaptionSegments,
+                        onImportSrt = onImportSrt,
+                        onExportSrt = onExportSrt,
+                    )
+                }
+
                 EditorTool.EXPORT -> {
                     ExportPane(
                         durationUs = state.durationUs,
@@ -782,6 +813,359 @@ fun EditorToolSheet(
             }
         }
     }
+}
+
+@Composable
+private fun CaptionPane(
+    state: EditorUiState,
+    isBusy: Boolean,
+    onTranscribeClipOffline: (CaptionLanguage, CaptionStyle) -> Unit,
+    onAddCaptionSegments: (List<CaptionSegment>, CaptionStyle) -> Unit,
+    onImportSrt: (Uri, CaptionStyle) -> Unit,
+    onExportSrt: () -> String,
+) {
+    val context = LocalContext.current
+    val capability = remember(context) { DanteAutoCaptionEngine.checkCapability(context) }
+
+    var selectedLang by remember { mutableStateOf(CaptionLanguage.INDONESIAN) }
+    var selectedStyle by remember { mutableStateOf(CaptionStyle.BOLD_YELLOW) }
+    var isDictating by remember { mutableStateOf(false) }
+    var partialText by remember { mutableStateOf("") }
+    var localMessage by remember { mutableStateOf<String?>(null) }
+    var recognizerRef by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    var phraseStartMs by remember { mutableStateOf(0L) }
+    var cursorTimelineUs by remember { mutableStateOf(state.playheadUs) }
+
+    val srtPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            localMessage = null
+            onImportSrt(uri, selectedStyle)
+        }
+    }
+
+    fun stopDictation() {
+        isDictating = false
+        runCatching { recognizerRef?.stopListening() }
+        runCatching { recognizerRef?.destroy() }
+        recognizerRef = null
+    }
+
+    fun startDictation() {
+        stopDictation()
+        localMessage = null
+        partialText = ""
+        cursorTimelineUs = state.playheadUs
+        phraseStartMs = System.currentTimeMillis()
+        runCatching {
+            val rec = DanteAutoCaptionEngine.createLiveOfflineRecognizer(context)
+            recognizerRef = rec
+            rec.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    phraseStartMs = System.currentTimeMillis()
+                    localMessage = "Mendengarkan suara offline (${selectedLang.label})…"
+                }
+
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val p = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (p.isNotBlank()) partialText = p
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val text = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        ?.trim()
+                        .orEmpty()
+                    if (text.isNotBlank()) {
+                        val elapsedUs = ((System.currentTimeMillis() - phraseStartMs) * 1000L)
+                            .coerceIn(1_200_000L, 12_000_000L)
+                        val startUs = cursorTimelineUs.coerceAtLeast(0L)
+                        val endUs = startUs + elapsedUs
+                        val chunks = DanteAutoCaptionEngine.splitSegmentIntoReadableCaptions(
+                            CaptionSegment(startUs, endUs, text),
+                            maxWords = 6,
+                        )
+                        onAddCaptionSegments(chunks, selectedStyle)
+                        cursorTimelineUs = endUs + 120_000L
+                        partialText = ""
+                        localMessage = "Tercatat: \"$text\""
+                    } else {
+                        localMessage = "Tidak ada teks yang tertangkap. Coba bicara lebih dekat."
+                    }
+                    stopDictation()
+                }
+
+                override fun onError(error: Int) {
+                    localMessage = DanteAutoCaptionEngine.mapSpeechError(error, selectedLang.code)
+                    partialText = ""
+                    stopDictation()
+                }
+            })
+            rec.startListening(DanteAutoCaptionEngine.buildLiveOfflineIntent(selectedLang.code))
+            isDictating = true
+        }.onFailure { err ->
+            localMessage = "Gagal membuka pengenalan suara: ${err.message ?: "tidak tersedia"}"
+            stopDictation()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) startDictation()
+        else localMessage = "Izin mikrofon diperlukan untuk dikte caption langsung."
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { stopDictation() }
+    }
+
+    // Status badge reflecting actual device capability honestly
+    val (capColor, capTitle, capDetail) = when {
+        capability.supportsAudioFilePipe -> Triple(
+            DanteSnapGreen,
+            "Transkripsi Offline Siap",
+            "Perangkat ini mendukung transkripsi file video/audio langsung (Android 13+) & dikte mikrofon.",
+        )
+        capability.isOnDeviceAvailable -> Triple(
+            DanteCyan,
+            "Dikte Offline Siap",
+            "Transkripsi langsung file butuh Android 13+. Gunakan 'Dikte Caption (Mic)' atau 'Impor .SRT'.",
+        )
+        else -> Triple(
+            Color(0xFFF59E0B),
+            "Paket Bahasa Offline Belum Aktif",
+            "Unduh bahasa offline di Pengaturan HP > Sistem > Bahasa / Voice Input, atau gunakan 'Impor .SRT'.",
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(DanteSurfaceAlt)
+            .border(1.dp, capColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = if (capability.supportsAudioFilePipe) Icons.Rounded.CheckCircle else Icons.Rounded.Info,
+            contentDescription = null,
+            tint = capColor,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(capTitle, style = MaterialTheme.typography.labelLarge, color = capColor, fontWeight = FontWeight.Bold)
+            Text(capDetail, style = MaterialTheme.typography.labelSmall, color = DanteMuted)
+        }
+    }
+
+    Text("Bahasa Suara", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(CaptionLanguage.entries) { lang ->
+            FilterChip(
+                selected = selectedLang == lang,
+                onClick = { selectedLang = lang },
+                label = { Text(lang.label) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = DanteCyan,
+                    selectedLabelColor = DanteOnCyan,
+                    containerColor = DanteSurfaceAlt,
+                    labelColor = DanteText,
+                ),
+            )
+        }
+    }
+
+    Text("Gaya Subtitle", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(CaptionStyle.entries) { st ->
+            FilterChip(
+                selected = selectedStyle == st,
+                onClick = { selectedStyle = st },
+                label = { Text(st.label) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = DanteCyan,
+                    selectedLabelColor = DanteOnCyan,
+                    containerColor = DanteSurfaceAlt,
+                    labelColor = DanteText,
+                ),
+            )
+        }
+    }
+
+    // Live style preview pill
+    val previewColor = remember(selectedStyle.textColorHex) {
+        runCatching { Color(android.graphics.Color.parseColor(selectedStyle.textColorHex)) }.getOrDefault(Color.White)
+    }
+    val previewBg = remember(selectedStyle.bgHex) {
+        selectedStyle.bgHex?.let {
+            runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull()
+        } ?: Color.Transparent
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0A0A0D))
+            .border(1.dp, DanteLine, RoundedCornerShape(10.dp))
+            .padding(vertical = 10.dp, horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (partialText.isNotBlank()) partialText else "Contoh caption otomatis",
+            color = previewColor,
+            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(previewBg)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+
+    val targetClip = state.selectedClip ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+    Text(
+        text = if (targetClip != null) "Target klip: ${targetClip.name} (${TimelineEngine.formatTimecode(targetClip.durationUs)})"
+        else "Pilih klip video atau audio di timeline terlebih dahulu.",
+        style = MaterialTheme.typography.labelSmall,
+        color = if (targetClip != null) DanteCyan else DanteMuted,
+    )
+
+    // Primary offline clip transcription button
+    Button(
+        onClick = { onTranscribeClipOffline(selectedLang, selectedStyle) },
+        enabled = !isBusy && !isDictating && targetClip != null,
+        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("caption_transcribe_button"),
+    ) {
+        if (isBusy) {
+            CircularProgressIndicator(color = DanteOnCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Memproses Caption Offline…", fontWeight = FontWeight.Bold)
+        } else {
+            Icon(Icons.Rounded.ClosedCaption, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Transkripsi Klip (Offline)", fontWeight = FontWeight.Bold)
+        }
+    }
+
+    // Live offline mic dictation (works on API 24+)
+    Button(
+        onClick = {
+            if (isDictating) {
+                stopDictation()
+            } else {
+                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (granted) startDictation()
+                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        },
+        enabled = !isBusy,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (isDictating) DanteDanger else DanteSurfaceAlt,
+            contentColor = if (isDictating) Color.White else DanteCyan,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .border(1.dp, if (isDictating) DanteDanger else DanteCyan.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+            .testTag("caption_live_mic_button"),
+    ) {
+        Icon(if (isDictating) Icons.Rounded.Stop else Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (isDictating) "Hentikan Dikte" else "Dikte Caption Langsung (Mic)",
+            fontWeight = FontWeight.Bold,
+        )
+    }
+
+    // SRT import & share row
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = {
+                runCatching {
+                    srtPicker.launch(arrayOf("text/plain", "application/x-subrip", "*/*"))
+                }.onFailure {
+                    localMessage = "Tidak dapat membuka pemilih file .SRT."
+                }
+            },
+            enabled = !isBusy && !isDictating,
+            modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("caption_import_srt_button"),
+        ) {
+            Icon(Icons.Rounded.FileOpen, contentDescription = null, tint = DanteText, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Impor .SRT", color = DanteText, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = {
+                val srt = onExportSrt()
+                if (srt.isBlank()) {
+                    localMessage = "Belum ada teks/caption untuk diekspor."
+                } else {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "Dante Cut Subtitle.srt")
+                        putExtra(Intent.EXTRA_TEXT, srt)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Bagikan Subtitle .SRT"))
+                    }.onFailure {
+                        localMessage = "Tidak ada aplikasi penerima untuk membagikan .SRT."
+                    }
+                }
+            },
+            modifier = Modifier
+                .weight(1f)
+                .height(48.dp)
+                .testTag("caption_export_srt_button"),
+        ) {
+            Icon(Icons.Rounded.Share, contentDescription = null, tint = DanteText, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Bagikan .SRT", color = DanteText, maxLines = 1)
+        }
+    }
+
+    val statusToShow = localMessage ?: state.captionStatus
+    if (!statusToShow.isNullOrBlank()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(DanteSurfaceAlt)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+            Text(statusToShow, style = MaterialTheme.typography.labelSmall, color = DanteText)
+        }
+    }
+
+    Text(
+        text = "Menggunakan mesin pengenalan suara bawaan Android (0 MB tambahan ukuran APK, tanpa kirim data ke server). Setiap baris caption otomatis masuk ke trek 'Caption' dan dapat diedit atau digeser.",
+        style = MaterialTheme.typography.labelSmall,
+        color = DanteMuted,
+    )
 }
 
 @Composable

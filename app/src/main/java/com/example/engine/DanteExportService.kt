@@ -3,6 +3,7 @@ package com.example.engine
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -11,16 +12,19 @@ import android.os.Build
 import android.os.IBinder
 
 /**
- * Minimal foreground notification host for active video exports.
- * Keeps export alive cleanly and displays live rendering percentage when user switches apps.
+ * Foreground notification host for active video exports.
+ * Optimized for Android 10 through Android 17 (API 29-37):
+ * - Declares FOREGROUND_SERVICE_TYPE_DATA_SYNC on API 29+.
+ * - Handles Android 15+ (API 35+) dataSync timeout callback cleanly to avoid system crashes.
+ * - Uses PendingIntent.FLAG_IMMUTABLE on notification tap for Android 12+ compliance.
  */
 class DanteExportService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopForegroundSafely()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         ensureChannel(this)
@@ -30,12 +34,35 @@ class DanteExportService : Service() {
             progressPercent = 0,
             indeterminate = true,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrDefault(false)
+        if (!started) {
+            stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Required safety for Android 15/16/17 (API 35+) dataSync foreground service time limit.
+        stopForegroundSafely()
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        stopForegroundSafely()
+        super.onDestroy()
+    }
+
+    private fun stopForegroundSafely() {
+        runCatching {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
     }
 
     companion object {
@@ -71,14 +98,26 @@ class DanteExportService : Service() {
                 @Suppress("DEPRECATION")
                 Notification.Builder(context)
             }
-            return builder
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+            val contentIntent = launchIntent?.let {
+                PendingIntent.getActivity(
+                    context,
+                    0,
+                    it.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            builder
                 .setContentTitle("Dante Cut")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setProgress(100, progressPercent, indeterminate)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .build()
+            if (contentIntent != null) {
+                builder.setContentIntent(contentIntent)
+            }
+            return builder.build()
         }
 
         private fun ensureChannel(context: Context) {

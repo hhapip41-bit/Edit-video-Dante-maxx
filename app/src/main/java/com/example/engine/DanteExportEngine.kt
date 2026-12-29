@@ -268,11 +268,12 @@ object DanteExportEngine {
             .setBitrate(spec.videoBitrateBps)
             .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
 
+        val isModernEncoder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         when (spec.speedMode) {
             ExportSpeedMode.TURBO -> {
                 builder
                     .setiFrameIntervalSeconds(3.0f)
-                    .setEncoderPerformanceParameters(max(targetFps, 120), 0)
+                    .setEncoderPerformanceParameters(if (isModernEncoder) max(targetFps, 120) else targetFps, 0)
             }
             ExportSpeedMode.SEIMBANG -> {
                 builder
@@ -283,7 +284,9 @@ object DanteExportEngine {
                 builder
                     .setiFrameIntervalSeconds(1.0f)
                     .setEncoderPerformanceParameters(targetFps, 1)
-                    .experimentalSetEnableHighQualityTargeting(true)
+                if (isModernEncoder) {
+                    builder.experimentalSetEnableHighQualityTargeting(true)
+                }
             }
         }
         return builder.build()
@@ -958,9 +961,13 @@ object DanteExportEngine {
         if (!file.exists()) return null
         val safeName = projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32).ifBlank { "DanteCut" }
         val displayName = "${safeName}_${System.currentTimeMillis()}.mp4"
+        val nowSec = System.currentTimeMillis() / 1000L
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+            put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+            put(MediaStore.Video.Media.SIZE, file.length())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/DanteCut")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -974,6 +981,7 @@ object DanteExportEngine {
             val out = context.contentResolver.openOutputStream(uri) ?: error("Tidak dapat membuka output galeri")
             out.use { stream ->
                 FileInputStream(file).use { input -> input.copyTo(stream) }
+                stream.flush()
             }
             true
         }.getOrDefault(false)
@@ -986,6 +994,7 @@ object DanteExportEngine {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             values.clear()
             values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            values.put(MediaStore.Video.Media.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
             runCatching { context.contentResolver.update(uri, values, null, null) }
         }
         return uri.toString()

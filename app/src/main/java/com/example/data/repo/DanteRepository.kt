@@ -123,7 +123,7 @@ class DanteRepository(private val context: Context) {
                     )
                 }
                 val displayName = queryDisplayName(uri) ?: "Klip_${System.currentTimeMillis() % 10000}"
-                val rawMime = context.contentResolver.getType(uri)
+                val rawMime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
                 val mime = if (rawMime.isNullOrBlank() || rawMime == "application/octet-stream") {
                     guessMime(displayName.ifBlank { uri.toString() })
                 } else {
@@ -139,7 +139,10 @@ class DanteRepository(private val context: Context) {
                 val copiedOk = runCatching {
                     val stream = context.contentResolver.openInputStream(uri) ?: return@runCatching false
                     stream.use { input ->
-                        FileOutputStream(localFile).use { output -> input.copyTo(output) }
+                        FileOutputStream(localFile).use { output ->
+                            input.copyTo(output, bufferSize = 256 * 1024)
+                            output.flush()
+                        }
                     }
                     localFile.exists() && localFile.length() > 0L
                 }.getOrDefault(false)
