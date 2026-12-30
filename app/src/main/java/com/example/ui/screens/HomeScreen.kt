@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
@@ -89,8 +90,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -130,6 +133,7 @@ fun HomeScreen(viewModel: DanteViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val editorState by viewModel.editor.collectAsStateWithLifecycle()
+    val rpcState by viewModel.rpcState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(editorState.toastMessage) {
@@ -330,10 +334,13 @@ fun HomeScreen(viewModel: DanteViewModel) {
                     autoSnap = settings.autoSnap,
                     haptic = settings.hapticFeedback,
                     trimAudioToVideo = settings.trimAudioToVideo,
+                    rpcState = rpcState,
                     onChangeFps = { fps -> viewModel.updateSettings { it.copy(defaultFps = fps) } },
                     onToggleSnap = { v -> viewModel.updateSettings { it.copy(autoSnap = v) } },
                     onToggleHaptic = { v -> viewModel.updateSettings { it.copy(hapticFeedback = v) } },
                     onToggleTrimAudio = { v -> viewModel.updateSettings { it.copy(trimAudioToVideo = v) } },
+                    onToggleRpc = viewModel::toggleLocalRpcServer,
+                    onNotify = viewModel::showToast,
                 )
             }
 
@@ -950,11 +957,15 @@ private fun SettingsTab(
     autoSnap: Boolean,
     haptic: Boolean,
     trimAudioToVideo: Boolean,
+    rpcState: com.example.engine.LocalRpcState,
     onChangeFps: (Int) -> Unit,
     onToggleSnap: (Boolean) -> Unit,
     onToggleHaptic: (Boolean) -> Unit,
     onToggleTrimAudio: (Boolean) -> Unit,
+    onToggleRpc: (Boolean) -> Unit,
+    onNotify: (String) -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -1014,6 +1025,59 @@ private fun SettingsTab(
                 checked = trimAudioToVideo,
                 onCheckedChange = onToggleTrimAudio,
             )
+        }
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(DanteSurface)
+                    .border(1.dp, if (rpcState.running) DanteCyan.copy(alpha = 0.5f) else DanteLine, RoundedCornerShape(18.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Server JSON-RPC Lokal (Automasi)", style = MaterialTheme.typography.titleMedium, color = DanteText)
+                        Text(
+                            "Khusus loopback 127.0.0.1 dengan token sesi (tidak terbuka ke Wi-Fi/internet).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DanteMuted,
+                        )
+                    }
+                    Switch(
+                        checked = rpcState.running,
+                        onCheckedChange = onToggleRpc,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = DanteOnCyan,
+                            checkedTrackColor = DanteCyan,
+                        ),
+                    )
+                }
+                if (rpcState.running) {
+                    Text(
+                        text = "Endpoint: ${rpcState.endpointUrl}\nPermintaan: ${rpcState.requestCount}" +
+                            (rpcState.lastMethod?.let { " • Terakhir: $it" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DanteCyan,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val curl = """curl -X POST ${rpcState.endpointUrl} -H "Authorization: Bearer ${rpcState.token}" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"project.info"}'"""
+                            clipboard.setText(AnnotatedString(curl))
+                            onNotify("Perintah curl JSON-RPC disalin ke clipboard.")
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("copy_rpc_curl_button"),
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Salin Contoh Perintah cURL + Token", color = DanteText)
+                    }
+                }
+                rpcState.error?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = DanteDanger)
+                }
+            }
         }
     }
 }

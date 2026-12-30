@@ -21,6 +21,7 @@ import com.example.data.db.TrackEntity
 import com.example.data.model.AspectPreset
 import com.example.data.model.ExportQuality
 import com.example.data.model.ExportSpeedMode
+import com.example.data.model.ExportVideoCodec
 import com.example.data.model.FilterPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
@@ -34,12 +35,20 @@ import com.example.domain.TimelineEngine
 import com.example.engine.CaptionLanguage
 import com.example.engine.CaptionSegment
 import com.example.engine.CaptionStyle
+import com.example.engine.DanteAudioAnalyzer
 import com.example.engine.DanteAutoCaptionEngine
 import com.example.engine.DanteBackgroundRemover
 import com.example.engine.DanteExportEngine
 import com.example.engine.DanteExportService
+import com.example.engine.DanteLocalRpcServer
+import com.example.engine.DanteTtsEngine
 import com.example.engine.ExportRequestSpec
 import com.example.engine.ExportState
+import com.example.engine.LocalRpcState
+import com.example.engine.TtsLanguage
+import com.example.engine.VoiceProfile
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -69,6 +78,7 @@ enum class EditorTool(val label: String) {
     STICKER("Stiker"),
     TRANSITION("Transisi"),
     RATIO("Rasio"),
+    TTS("Suara TTS"),
     VOICEOVER("Rekam Suara"),
     EXPORT("Ekspor"),
 }
@@ -100,6 +110,7 @@ data class EditorUiState(
     val fullscreenPreview: Boolean = false,
     val pendingTransitionClipId: String? = null,
     val captionStatus: String? = null,
+    val activeVoiceProfile: VoiceProfile? = null,
 ) {
     val selectedClip: ClipEntity?
         get() = clips.firstOrNull { it.id == selectedClipId }
@@ -140,6 +151,11 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserSettings())
 
     val exportState: StateFlow<ExportState> = DanteExportEngine.state
+
+    private val localRpcServer = DanteLocalRpcServer { method, params ->
+        dispatchLocalRpc(method, params)
+    }
+    val rpcState: StateFlow<LocalRpcState> = localRpcServer.state
 
     private val undoStack = ArrayDeque<HistoryEntry>()
     private val redoStack = ArrayDeque<HistoryEntry>()
@@ -434,6 +450,8 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 showToast("Trek audio baru ditambahkan (${assets.size} file).")
+            } catch (e: Exception) {
+                showToast("Gagal menambahkan audio: ${e.message ?: "kesalahan tidak diketahui"}")
             } finally {
                 _isBusy.value = false
             }
@@ -475,6 +493,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
             isPlaying = false,
             snapping = settings.value.autoSnap,
             activeTool = pendingTool,
+            captionStatus = null,
         )
         _route.value = AppRoute.EDITOR
     }
@@ -695,9 +714,12 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSelectedClip(transform: (ClipEntity, StudioParams) -> Pair<ClipEntity, StudioParams>) {
+    fun updateSelectedClip(
+        pushHistory: Boolean = true,
+        transform: (ClipEntity, StudioParams) -> Pair<ClipEntity, StudioParams>,
+    ) {
         val targetId = _editor.value.selectedClipId ?: return
-        mutateTimeline(pushHistory = true) { state ->
+        mutateTimeline(pushHistory = pushHistory) { state ->
             state.copy(
                 clips = state.clips.map { clip ->
                     if (clip.id == targetId) {
@@ -760,14 +782,20 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     showToast(err.message ?: "Gagal menghapus latar foto.")
                     return@launch
                 }
-                val cutoutAsset = repo.registerCutoutImageFile(
-                    file = outFile,
-                    projectId = proj.id,
-                    displayName = "${asset.displayName.substringBeforeLast('.')} (Tanpa Latar)",
-                    durationUs = asset.durationUs,
-                    width = asset.width,
-                    height = asset.height,
-                )
+                val cutoutAsset = try {
+                    repo.registerCutoutImageFile(
+                        file = outFile,
+                        projectId = proj.id,
+                        displayName = "${asset.displayName.substringBeforeLast('.')} (Tanpa Latar)",
+                        durationUs = asset.durationUs,
+                        width = asset.width,
+                        height = asset.height,
+                    )
+                } catch (e: Exception) {
+                    runCatching { outFile.delete() }
+                    showToast(e.message ?: "Gagal menyimpan hasil hapus latar.")
+                    return@launch
+                }
                 mutateTimeline(pushHistory = true) { s ->
                     s.copy(
                         mediaById = s.mediaById + (cutoutAsset.id to cutoutAsset),
@@ -786,7 +814,8 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addTextOverlay(text: String, colorHex: String = "#FFFFFF") {
         val proj = _editor.value.project ?: return
-        val content = text.trim().ifBlank { "Teks Baru" }
+        val content = text.trim().take(200).ifBlank { "Teks Baru" }
+        val safeHex = if (colorHex.startsWith("#")) colorHex else "#$colorHex"
         mutateTimeline(pushHistory = true) { state ->
             var tracks = state.tracks
             val textTrack = tracks.firstOrNull { TrackKind.fromName(it.kind) == TrackKind.TEXT }
@@ -796,14 +825,21 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 trackId = textTrack.id,
                 mediaAssetId = null,
                 name = content.take(20),
-                startUs = state.playheadUs,
+                startUs = state.playheadUs.coerceAtLeast(0L),
                 durationUs = 3_000_000L,
                 inUs = 0L,
                 outUs = 3_000_000L,
-                studioJson = StudioParams(textContent = content, textColorHex = colorHex, posX = 0.5f, posY = 0.3f).toJsonString(),
+                studioJson = StudioParams(
+                    textContent = content,
+                    textColorHex = safeHex,
+                    posX = 0.5f,
+                    posY = 0.3f,
+                ).toJsonString(),
             )
             state.copy(tracks = tracks, clips = state.clips + newClip, selectedClipId = newClip.id)
         }
+        triggerLightHaptic()
+        showToast("Teks ditambahkan di playhead.")
     }
 
     fun transcribeSelectedClipOffline(language: CaptionLanguage, style: CaptionStyle) {
@@ -884,6 +920,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                         textContent = seg.text,
                         textColorHex = style.textColorHex,
                         textBgHex = style.bgHex,
+                        textOutlineHex = style.outlineHex,
                         textSizeSp = style.sizeSp,
                         posX = 0.5f,
                         posY = style.posY,
@@ -898,6 +935,534 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         }
         triggerLightHaptic()
         showToast("$toastPrefix: ${segments.size} baris ditambahkan.")
+    }
+
+    fun detectBeatsOnSelectedClip() {
+        val state = _editor.value
+        val proj = state.project ?: return
+        val clip = state.selectedClip
+            ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+            ?: run {
+                showToast("Pilih klip audio atau video terlebih dahulu.")
+                return
+            }
+        val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: run {
+            showToast("Klip terpilih tidak memiliki file media.")
+            return
+        }
+        if (MediaKind.fromName(asset.kind) == MediaKind.IMAGE) {
+            showToast("Foto tidak memiliki ritme suara. Pilih klip video atau musik.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = DanteAudioAnalyzer.detectBeats(
+                    context = getApplication(),
+                    uriString = asset.uri,
+                    clipStartTimelineUs = clip.startUs,
+                    inUs = clip.inUs,
+                    outUs = clip.outUs,
+                    clipDurationUs = clip.durationUs,
+                    speed = clip.speed,
+                )
+                res.onSuccess { analysis ->
+                    mutateTimeline(pushHistory = true) { s ->
+                        val cleaned = s.markers.filterNot { it.label.startsWith("Beat ") }
+                        val newMarkers = analysis.beatTimelineUs.map { t ->
+                            MarkerEntity(
+                                id = UUID.randomUUID().toString(),
+                                projectId = proj.id,
+                                timeUs = t,
+                                label = "Beat ${analysis.bpm}",
+                            )
+                        }
+                        s.copy(markers = cleaned + newMarkers)
+                    }
+                    triggerLightHaptic()
+                    showToast("Terdeteksi ${analysis.bpm} BPM • ${analysis.beatTimelineUs.size} penanda beat ditambahkan.")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Gagal menganalisis beat musik.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun removeSilenceOnSelectedClip() {
+        val state = _editor.value
+        val clip = state.selectedClip
+            ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+            ?: run {
+                showToast("Pilih klip video atau suara terlebih dahulu.")
+                return
+            }
+        val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: run {
+            showToast("Klip terpilih tidak memiliki file media.")
+            return
+        }
+        if (MediaKind.fromName(asset.kind) == MediaKind.IMAGE) {
+            showToast("Klip foto tidak memiliki jeda suara.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = DanteAudioAnalyzer.detectActiveSpeechRanges(
+                    context = getApplication(),
+                    uriString = asset.uri,
+                    inUs = clip.inUs,
+                    outUs = clip.outUs,
+                    clipDurationUs = clip.durationUs,
+                    speed = clip.speed,
+                )
+                res.onSuccess { ranges ->
+                    val safeSpeed = clip.speed.coerceIn(0.25f, 4f)
+                    val totalNewDurUs = ranges.sumOf { ((it.sourceEndUs - it.sourceStartUs) / safeSpeed).toLong() }
+                    val savedUs = (clip.durationUs - totalNewDurUs).coerceAtLeast(0L)
+                    if (ranges.size == 1 && savedUs < 250_000L) {
+                        showToast("Tidak ditemukan jeda hening panjang (>0,5 detik) pada klip ini.")
+                        return@onSuccess
+                    }
+                    mutateTimeline(pushHistory = true) { s ->
+                        val others = s.clips.filterNot { it.id == clip.id }
+                        var cursor = clip.startUs
+                        val replacements = ranges.mapIndexed { idx, rng ->
+                            val segDur = ((rng.sourceEndUs - rng.sourceStartUs) / safeSpeed)
+                                .toLong()
+                                .coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US)
+                            val c = clip.copy(
+                                id = if (idx == 0) clip.id else UUID.randomUUID().toString(),
+                                startUs = cursor,
+                                durationUs = segDur,
+                                inUs = rng.sourceStartUs,
+                                outUs = rng.sourceEndUs,
+                            )
+                            cursor += segDur
+                            c
+                        }
+                        val firstDur = replacements.firstOrNull()?.durationUs ?: clip.durationUs
+                        val nextKeyframes = s.keyframes.mapNotNull { kf ->
+                            if (kf.clipId != clip.id) kf
+                            else if (kf.localUs in 0L..firstDur) kf
+                            else null
+                        }
+                        s.copy(
+                            clips = others + replacements,
+                            keyframes = nextKeyframes,
+                            selectedClipId = replacements.firstOrNull()?.id ?: s.selectedClipId,
+                        )
+                    }
+                    val savedSec = String.format(java.util.Locale.US, "%.1f", savedUs / 1_000_000f)
+                    triggerLightHaptic()
+                    showToast("Jeda hening dipotong! Hemat ${savedSec} dtk (${ranges.size} segmen aktif).")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Gagal mendeteksi jeda hening.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun updateCaptionClipText(clipId: String, newText: String) {
+        val cleaned = newText.trim().take(200)
+        if (cleaned.isBlank()) {
+            deleteCaptionClip(clipId)
+            return
+        }
+        mutateTimeline(pushHistory = true) { state ->
+            state.copy(
+                clips = state.clips.map { clip ->
+                    if (clip.id == clipId) {
+                        val s = TimelineEngine.parseStudio(clip).copy(textContent = cleaned)
+                        clip.copy(name = cleaned.take(22), studioJson = s.toJsonString())
+                    } else clip
+                }
+            )
+        }
+    }
+
+    fun deleteCaptionClip(clipId: String) {
+        mutateTimeline(pushHistory = true) { state ->
+            state.copy(
+                clips = state.clips.filterNot { it.id == clipId },
+                selectedClipId = if (state.selectedClipId == clipId) null else state.selectedClipId,
+            )
+        }
+        showToast("Baris transkrip dihapus.")
+    }
+
+    fun stripFillerWordsFromCaptions() {
+        var changedCount = 0
+        val textTrackIds = _editor.value.tracks
+            .filter { TrackKind.fromName(it.kind) == TrackKind.TEXT }
+            .map { it.id }
+            .toSet()
+        if (textTrackIds.isEmpty()) {
+            showToast("Belum ada teks/caption di timeline.")
+            return
+        }
+        mutateTimeline(pushHistory = true) { state ->
+            val updated = state.clips.mapNotNull { clip ->
+                if (clip.trackId !in textTrackIds) return@mapNotNull clip
+                val s = TimelineEngine.parseStudio(clip)
+                val raw = s.textContent ?: return@mapNotNull clip
+                val cleaned = DanteAutoCaptionEngine.stripFillerWords(raw)
+                if (cleaned != raw) changedCount++
+                if (cleaned.isBlank()) null
+                else clip.copy(
+                    name = cleaned.take(22),
+                    studioJson = s.copy(textContent = cleaned).toJsonString(),
+                )
+            }
+            state.copy(clips = updated)
+        }
+        if (changedCount > 0) {
+            triggerLightHaptic()
+            showToast("Berhasil membersihkan kata pengisi di $changedCount baris.")
+        } else {
+            showToast("Tidak ditemukan kata pengisi (eh/em/anu/um/uh).")
+        }
+    }
+
+    fun seekToTimelineUs(timeUs: Long) {
+        scrubTo(timeUs)
+        endScrub()
+    }
+
+    fun synthesizeTtsToTimeline(
+        text: String,
+        language: TtsLanguage,
+        pitch: Float,
+        rate: Float,
+    ) {
+        val proj = _editor.value.project ?: return
+        val app = getApplication<Application>()
+        val profile = _editor.value.activeVoiceProfile
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val ttsDir = File(app.filesDir, "dante_tts")
+                val res = DanteTtsEngine.synthesizeToWav(
+                    context = app,
+                    text = text,
+                    language = language,
+                    pitch = pitch,
+                    speechRate = rate,
+                    outputDir = ttsDir,
+                )
+                res.onSuccess { synth ->
+                    val label = "TTS: ${text.trim().take(18)}"
+                    val asset = try {
+                        repo.registerAudioFile(synth.file, proj.id, label, synth.durationUs)
+                    } catch (e: Exception) {
+                        runCatching { synth.file.delete() }
+                        showToast(e.message ?: "Gagal menyimpan file audio TTS.")
+                        return@onSuccess
+                    }
+                    val studio = if (profile != null) {
+                        StudioParams(eqBandsDb = profile.eqBandsDb, gainDb = profile.gainDb)
+                    } else {
+                        StudioParams()
+                    }
+                    mutateTimeline(pushHistory = true) { state ->
+                        var tracks = state.tracks
+                        val audioTrack = tracks.firstOrNull {
+                            TrackKind.fromName(it.kind) == TrackKind.AUDIO && it.name.contains("TTS", ignoreCase = true)
+                        } ?: tracks.firstOrNull {
+                            TrackKind.fromName(it.kind) == TrackKind.AUDIO
+                        } ?: TrackEntity(
+                            UUID.randomUUID().toString(),
+                            proj.id,
+                            TrackKind.AUDIO.name,
+                            "Audio TTS",
+                            tracks.size,
+                        ).also { tracks = tracks + it }
+                        val newClip = ClipEntity(
+                            id = UUID.randomUUID().toString(),
+                            trackId = audioTrack.id,
+                            mediaAssetId = asset.id,
+                            name = label,
+                            startUs = state.playheadUs.coerceAtLeast(0L),
+                            durationUs = asset.durationUs,
+                            inUs = 0L,
+                            outUs = asset.durationUs,
+                            studioJson = studio.toJsonString(),
+                        )
+                        state.copy(
+                            tracks = tracks,
+                            clips = state.clips + newClip,
+                            mediaById = state.mediaById + (asset.id to asset),
+                            selectedClipId = newClip.id,
+                        )
+                    }
+                    triggerLightHaptic()
+                    val profileNote = if (profile != null) " + profil ${profile.name}" else ""
+                    showToast("Audio TTS (${synth.usedLocaleLabel}$profileNote) ditambahkan.")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Gagal membuat audio TTS.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun analyzeVoiceSampleUri(uri: Uri, name: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = DanteTtsEngine.analyzeVoiceSample(getApplication(), uri.toString(), name)
+                res.onSuccess { profile ->
+                    _editor.update { it.copy(activeVoiceProfile = profile) }
+                    triggerLightHaptic()
+                    showToast("Profil suara aktif: ~${profile.estimatedPitchHz} Hz (Pitch ${String.format(java.util.Locale.US, "%.2fx", profile.ttsPitchScale)})")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Gagal menganalisis sampel suara.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun analyzeVoiceSampleFile(file: File, durationUs: Long) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = DanteTtsEngine.analyzeVoiceSample(getApplication(), Uri.fromFile(file).toString(), "Rekaman ${durationUs / 1_000_000L}d")
+                res.onSuccess { profile ->
+                    _editor.update { it.copy(activeVoiceProfile = profile) }
+                    triggerLightHaptic()
+                    showToast("Profil suara aktif: ~${profile.estimatedPitchHz} Hz.")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Gagal menganalisis rekaman suara.")
+                }
+            } finally {
+                runCatching { file.delete() }
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun clearVoiceProfile() {
+        _editor.update { it.copy(activeVoiceProfile = null) }
+        showToast("Profil suara dihapus.")
+    }
+
+    fun autoAlignClipsToBeats() {
+        val state = _editor.value
+        val beatTimes = state.markers
+            .filter { it.label.startsWith("Beat ") }
+            .map { it.timeUs }
+            .distinct()
+            .sorted()
+        if (beatTimes.size < 2) {
+            showToast("Deteksi Beat terlebih dahulu agar penanda beat tersedia di timeline.")
+            return
+        }
+        val mainVideoTrack = state.tracks.firstOrNull { TrackKind.fromName(it.kind) == TrackKind.VIDEO } ?: return
+        val videoClips = state.clips.filter { it.trackId == mainVideoTrack.id }.sortedBy { it.startUs }
+        if (videoClips.size < 2) {
+            showToast("Tambahkan minimal 2 klip video/foto untuk disusun ke beat.")
+            return
+        }
+        mutateTimeline(pushHistory = true) { s ->
+            val others = s.clips.filterNot { it.trackId == mainVideoTrack.id }
+            val snapped = videoClips.mapIndexed { idx, clip ->
+                val targetStart = beatTimes.getOrElse(idx) {
+                    if (idx == 0) 0L else beatTimes.last() + (idx - beatTimes.lastIndex) * 1_500_000L
+                }
+                val targetEnd = beatTimes.getOrElse(idx + 1) {
+                    targetStart + clip.durationUs.coerceAtLeast(600_000L)
+                }
+                val desiredDur = (targetEnd - targetStart).coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US)
+                val safeSpeed = clip.speed.coerceIn(0.25f, 4f)
+                val asset = clip.mediaAssetId?.let { s.mediaById[it] }
+                val isVideo = asset != null && MediaKind.fromName(asset.kind) == MediaKind.VIDEO && asset.durationUs > 0L
+                val maxSourceDur = if (isVideo) (asset!!.durationUs - clip.inUs).coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US) else Long.MAX_VALUE
+                val clampedDur = if (isVideo) {
+                    desiredDur.coerceAtMost((maxSourceDur / safeSpeed).toLong().coerceAtLeast(TimelineEngine.MIN_CLIP_DURATION_US))
+                } else desiredDur
+                val nextOut = if (isVideo) {
+                    (clip.inUs + (clampedDur * safeSpeed).toLong()).coerceAtMost(asset!!.durationUs)
+                } else {
+                    clip.inUs + (clampedDur * safeSpeed).toLong()
+                }
+                clip.copy(
+                    startUs = targetStart,
+                    durationUs = clampedDur,
+                    outUs = nextOut,
+                )
+            }
+            s.copy(clips = others + snapped, playheadUs = beatTimes.firstOrNull() ?: s.playheadUs)
+        }
+        triggerLightHaptic()
+        showToast("${videoClips.size} klip diselaraskan ke penanda beat.")
+    }
+
+    fun convertLongToShort(targetSeconds: Int = 30) {
+        val state = _editor.value
+        val proj = state.project ?: return
+        val clip = state.selectedClip
+            ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
+            ?: run {
+                showToast("Pilih klip video terlebih dahulu.")
+                return
+            }
+        val asset = clip.mediaAssetId?.let { state.mediaById[it] } ?: return
+        if (MediaKind.fromName(asset.kind) == MediaKind.IMAGE) {
+            showToast("Fitur Auto-Shorts memerlukan klip video.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                // Switch canvas aspect to vertical 9:16
+                repo.updateProjectSpec(proj.id, AspectPreset.RATIO_9_16.width, AspectPreset.RATIO_9_16.height, proj.fpsNum)
+                val targetUs = targetSeconds.coerceIn(10, 60) * 1_000_000L
+                val highlightRes = DanteAudioAnalyzer.findTopHighlightRange(
+                    context = getApplication(),
+                    uriString = asset.uri,
+                    inUs = clip.inUs,
+                    outUs = clip.outUs,
+                    clipDurationUs = clip.durationUs,
+                    targetDurationUs = targetUs,
+                    speed = clip.speed,
+                )
+                val rng = highlightRes.getOrNull()
+                val sameTrackClips = _editor.value.clips.filter { it.trackId == clip.trackId }
+                val keepStartUs = if (sameTrackClips.size == 1) 0L else clip.startUs
+                var trimmedToHighlight = false
+                mutateTimeline(pushHistory = true) { s ->
+                    val nextClips = if (rng != null && clip.durationUs > targetUs + 500_000L) {
+                        val safeSpeed = clip.speed.coerceIn(0.25f, 4f)
+                        val dur = ((rng.sourceEndUs - rng.sourceStartUs) / safeSpeed)
+                            .toLong()
+                            .coerceAtLeast(1_000_000L)
+                        trimmedToHighlight = true
+                        s.clips.map { c ->
+                            if (c.id == clip.id) c.copy(startUs = keepStartUs, durationUs = dur, inUs = rng.sourceStartUs, outUs = rng.sourceEndUs)
+                            else c
+                        }
+                    } else if (clip.durationUs > targetUs + 500_000L) {
+                        val safeSpeed = clip.speed.coerceIn(0.25f, 4f)
+                        val newOut = (clip.inUs + (targetUs * safeSpeed).toLong()).coerceAtMost(
+                            asset.durationUs.takeIf { it > 0L } ?: (clip.inUs + (targetUs * safeSpeed).toLong())
+                        )
+                        val dur = ((newOut - clip.inUs) / safeSpeed).toLong().coerceAtLeast(1_000_000L)
+                        s.clips.map { c ->
+                            if (c.id == clip.id) c.copy(startUs = keepStartUs, durationUs = dur, outUs = newOut)
+                            else c
+                        }
+                    } else s.clips
+                    val marker = MarkerEntity(UUID.randomUUID().toString(), proj.id, keepStartUs, "Highlight Short ${targetSeconds}d")
+                    s.copy(
+                        project = proj.copy(width = AspectPreset.RATIO_9_16.width, height = AspectPreset.RATIO_9_16.height),
+                        clips = nextClips,
+                        markers = s.markers.filterNot { it.label.startsWith("Highlight Short") } + marker,
+                        playheadUs = keepStartUs,
+                    )
+                }
+                triggerLightHaptic()
+                if (trimmedToHighlight) {
+                    showToast("Auto-Shorts 9:16 selesai! Highlight terbaik (${targetSeconds} dtk) siap diedit.")
+                } else if (rng == null && clip.durationUs > targetUs + 500_000L) {
+                    showToast("Kanvas diubah ke 9:16 dan dipotong ${targetSeconds} dtk (klip tidak memiliki audio untuk analisis highlight).")
+                } else {
+                    showToast("Kanvas diubah ke 9:16 untuk Shorts (${TimelineEngine.formatDurationShort(clip.durationUs)}).")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun toggleLocalRpcServer(enabled: Boolean) {
+        if (enabled) {
+            localRpcServer.start()
+            showToast("Server JSON-RPC lokal diaktifkan di 127.0.0.1:17420.")
+        } else {
+            localRpcServer.stop()
+            showToast("Server JSON-RPC lokal dihentikan.")
+        }
+    }
+
+    private fun dispatchLocalRpc(method: String, params: JSONObject): JSONObject {
+        val state = _editor.value
+        return when (method) {
+            "ping" -> JSONObject().put("ok", true).put("app", "Dante Cut").put("version", "1.0")
+            "project.info" -> JSONObject().apply {
+                put("name", state.project?.name ?: "")
+                put("width", state.project?.width ?: 1080)
+                put("height", state.project?.height ?: 1920)
+                put("fps", state.project?.fpsNum ?: 30)
+                put("durationUs", state.durationUs)
+                put("clipCount", state.clips.size)
+                put("trackCount", state.tracks.size)
+            }
+            "timeline.summary" -> JSONObject().apply {
+                put("playheadUs", state.playheadUs)
+                put("clips", JSONArray(state.clips.map { c ->
+                    JSONObject().put("id", c.id).put("name", c.name).put("startUs", c.startUs).put("durationUs", c.durationUs)
+                }))
+                put("markers", JSONArray(state.markers.map { m ->
+                    JSONObject().put("label", m.label).put("timeUs", m.timeUs)
+                }))
+            }
+            "marker.add" -> {
+                if (state.project == null) throw IllegalStateException("Tidak ada proyek yang sedang dibuka.")
+                val label = params.optString("label", "Penanda RPC").take(40).ifBlank { "Penanda RPC" }
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) { addMarkerAtPlayhead(label) }
+                JSONObject().put("ok", true).put("label", label)
+            }
+            "clip.addText" -> {
+                if (state.project == null) throw IllegalStateException("Tidak ada proyek yang sedang dibuka.")
+                val text = params.optString("text", "").take(200)
+                val color = params.optString("color", "#FFFFFF").take(9)
+                if (text.isBlank()) throw IllegalArgumentException("Parameter 'text' wajib diisi")
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) { addTextOverlay(text, color) }
+                JSONObject().put("ok", true).put("text", text)
+            }
+            "project.setAspect" -> {
+                if (state.project == null) throw IllegalStateException("Tidak ada proyek yang sedang dibuka.")
+                val aspectStr = params.optString("aspect", "9:16")
+                val fps = params.optInt("fps", 30).let { if (it in listOf(24, 30, 60)) it else 30 }
+                val aspect = AspectPreset.entries.firstOrNull { it.label == aspectStr } ?: AspectPreset.RATIO_9_16
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) { updateProjectAspectAndFps(aspect, fps) }
+                JSONObject().put("ok", true).put("aspect", aspect.label).put("fps", fps)
+            }
+            "caption.stripFillers" -> {
+                if (state.project == null) throw IllegalStateException("Tidak ada proyek yang sedang dibuka.")
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main) { stripFillerWordsFromCaptions() }
+                JSONObject().put("ok", true)
+            }
+            "export.status" -> {
+                val es = exportState.value
+                JSONObject().apply {
+                    when (es) {
+                        ExportState.Idle -> put("status", "idle")
+                        is ExportState.Running -> {
+                            put("status", "running")
+                            put("progress", es.progress.toDouble())
+                            put("message", es.statusText)
+                        }
+                        is ExportState.Completed -> {
+                            put("status", "completed")
+                            put("elapsedSec", es.elapsedSec.toDouble())
+                        }
+                        is ExportState.Cancelled -> put("status", "cancelled")
+                        is ExportState.Failed -> {
+                            put("status", "failed")
+                            put("error", es.error)
+                        }
+                    }
+                }
+            }
+            else -> throw IllegalArgumentException("Method tidak dikenal: $method")
+        }
     }
 
     fun importSrtFile(uri: Uri, style: CaptionStyle) {
@@ -973,9 +1538,18 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addVoiceOverClip(file: File, durationUs: Long) {
-        val proj = _editor.value.project ?: return
+        val proj = _editor.value.project ?: run {
+            runCatching { file.delete() }
+            return
+        }
         viewModelScope.launch {
-            val asset = repo.registerAudioFile(file, proj.id, "Rekaman Suara", durationUs)
+            val asset = try {
+                repo.registerAudioFile(file, proj.id, "Rekaman Suara", durationUs)
+            } catch (e: Exception) {
+                runCatching { file.delete() }
+                showToast(e.message ?: "Gagal menyimpan rekaman suara.")
+                return@launch
+            }
             mutateTimeline(pushHistory = true) { state ->
                 var tracks = state.tracks
                 val audioTrack = tracks.firstOrNull { TrackKind.fromName(it.kind) == TrackKind.AUDIO }
@@ -1169,7 +1743,12 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         fps: Int,
         quality: ExportQuality,
         speedMode: ExportSpeedMode = ExportSpeedMode.TURBO,
+        codec: ExportVideoCodec = ExportVideoCodec.H264,
     ) {
+        if (DanteExportEngine.state.value is ExportState.Running) {
+            showToast("Ekspor lain sedang berjalan. Tunggu hingga selesai atau batalkan.")
+            return
+        }
         val state = _editor.value
         val proj = state.project ?: return
         val app = getApplication<Application>()
@@ -1187,7 +1766,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
             projectName = proj.name,
             outputPath = outputFile.absolutePath,
             status = "running",
-            resolutionLabel = "${resolutionShortSide}p · ${fps}fps · ${speedMode.labelId}",
+            resolutionLabel = "${resolutionShortSide}p · ${fps}fps · ${codec.name} · ${speedMode.labelId}",
             message = "Menyiapkan…",
         )
         viewModelScope.launch {
@@ -1203,6 +1782,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                 height = outH,
                 fps = fps,
                 videoBitrateBps = quality.bitrateBps,
+                codec = codec,
                 speedMode = speedMode,
                 tracks = state.tracks,
                 clips = state.clips,
@@ -1292,5 +1872,10 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         runCatching {
             app.startService(Intent(app, DanteExportService::class.java).setAction(DanteExportService.ACTION_STOP))
         }
+    }
+
+    override fun onCleared() {
+        localRpcServer.stop()
+        super.onCleared()
     }
 }

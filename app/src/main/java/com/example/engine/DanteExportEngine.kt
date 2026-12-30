@@ -8,6 +8,9 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -53,7 +56,9 @@ import com.example.data.db.ClipEntity
 import com.example.data.db.KeyframeEntity
 import com.example.data.db.MediaAssetEntity
 import com.example.data.db.TrackEntity
+import com.example.data.model.AudioFxPreset
 import com.example.data.model.ExportSpeedMode
+import com.example.data.model.ExportVideoCodec
 import com.example.data.model.MediaKind
 import com.example.data.model.StudioParams
 import com.example.data.model.TrackKind
@@ -98,6 +103,7 @@ data class ExportRequestSpec(
     val height: Int,
     val fps: Int,
     val videoBitrateBps: Int,
+    val codec: ExportVideoCodec = ExportVideoCodec.H264,
     val speedMode: ExportSpeedMode = ExportSpeedMode.TURBO,
     val tracks: List<TrackEntity>,
     val clips: List<ClipEntity>,
@@ -138,7 +144,14 @@ object DanteExportEngine {
     private var activeOutputFile: File? = null
     private var pollRunnable: Runnable? = null
     private var exportStartElapsedMs: Long = 0L
+    private var exportGeneration: Long = 0L
     private val overlayBitmaps = mutableListOf<Bitmap>()
+
+    fun isHevcEncoderAvailable(): Boolean = runCatching {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(MimeTypes.VIDEO_H265, ignoreCase = true) }
+        }
+    }.getOrDefault(false)
 
     fun startExport(context: Context, spec: ExportRequestSpec) {
         if (_state.value is ExportState.Running) return
@@ -157,8 +170,9 @@ object DanteExportEngine {
 
         mainHandler.post {
             try {
+                exportGeneration++
                 recycleOverlayBitmaps()
-                val built = buildComposition(spec)
+                val built = buildComposition(appContext, spec)
                 val encoderSettings = buildVideoEncoderSettings(spec)
                 val encoderFactory = DefaultEncoderFactory.Builder(appContext)
                     .setRequestedVideoEncoderSettings(encoderSettings)
@@ -166,8 +180,13 @@ object DanteExportEngine {
                     .setEnableFallback(true)
                     .build()
 
+                val selectedMime = if (spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()) {
+                    MimeTypes.VIDEO_H265
+                } else {
+                    MimeTypes.VIDEO_H264
+                }
                 val transformerBuilder = Transformer.Builder(appContext)
-                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setVideoMimeType(selectedMime)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .setEncoderFactory(encoderFactory)
                     .experimentalSetTrimOptimizationEnabled(true)
@@ -247,12 +266,17 @@ object DanteExportEngine {
     fun cancelExport() {
         val jobId = activeJobId ?: return
         mainHandler.post {
+            val gen = exportGeneration
             stopPolling()
             runCatching { activeTransformer?.cancel() }
             activeTransformer = null
             activeOutputFile?.let { f -> runCatching { if (f.exists()) f.delete() } }
             activeOutputFile = null
             _state.value = ExportState.Cancelled(jobId)
+            // Delay recycle slightly so Transformer GL threads finish shutting down first.
+            mainHandler.postDelayed({
+                if (exportGeneration == gen) recycleOverlayBitmaps()
+            }, 600L)
         }
     }
 
@@ -345,7 +369,7 @@ object DanteExportEngine {
         overlayBitmaps.clear()
     }
 
-    private fun buildComposition(spec: ExportRequestSpec): BuiltCompositionResult {
+    private fun buildComposition(context: Context, spec: ExportRequestSpec): BuiltCompositionResult {
         val sequences = mutableListOf<EditedMediaItemSequence>()
         val overlayTrackMeta = mutableMapOf<Int, BuiltOverlayTrack>()
         val visibleTracks = spec.tracks.filter { !it.hidden }.sortedBy { it.sortIndex }
@@ -437,10 +461,16 @@ object DanteExportEngine {
         } else {
             null
         }
+        val selectedMime = if (spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()) {
+            MimeTypes.VIDEO_H265
+        } else {
+            MimeTypes.VIDEO_H264
+        }
         val sourceMatchesCanvas = soleVideoAsset != null &&
             MediaKind.fromName(soleVideoAsset.kind) == MediaKind.VIDEO &&
             abs(soleVideoAsset.width - spec.width) <= 16 &&
-            abs(soleVideoAsset.height - spec.height) <= 16
+            abs(soleVideoAsset.height - spec.height) <= 16 &&
+            sourceVideoCodecMatches(context, soleVideoAsset.uri, selectedMime)
         val canTransmuxVideo = sourceMatchesCanvas && !anyVideoEffectsApplied && spec.speedMode == ExportSpeedMode.TURBO
         val canTransmuxAudio = canTransmuxVideo && !anyAudioEffectsApplied
 
@@ -623,6 +653,7 @@ object DanteExportEngine {
             val audioProcessors = mutableListOf<AudioProcessor>()
             val needsEqOrFade = abs(clip.volume - 1f) > 0.01f ||
                 studio.gainDb != 0f ||
+                studio.audioFx != AudioFxPreset.NORMAL ||
                 studio.eqBandsDb.any { it != 0f } ||
                 studio.fadeInUs > 0L ||
                 studio.fadeOutUs > 0L
@@ -631,6 +662,7 @@ object DanteExportEngine {
                 audioProcessors += DanteEqualizerAudioProcessor().apply {
                     volumeScale = clip.volume.coerceIn(0f, 1f)
                     gainDb = studio.gainDb
+                    audioFx = studio.audioFx
                     setBandsDb(studio.eqBandsDb.toFloatArray())
                     fadeInUs = studio.fadeInUs
                     fadeOutUs = studio.fadeOutUs
@@ -822,9 +854,11 @@ object DanteExportEngine {
                     text = studio.textContent,
                     textColorHex = studio.textColorHex,
                     textBgHex = studio.textBgHex,
+                    textOutlineHex = studio.textOutlineHex,
                     textSizeSp = studio.textSizeSp,
                     resolutionScale = scaleFactor,
                     maxFrameWidth = spec.width.coerceAtLeast(360),
+                    maxFrameHeight = spec.height.coerceAtLeast(360),
                 )
                 overlayBitmaps += bmp
                 overlays += object : BitmapOverlay() {
@@ -879,21 +913,26 @@ object DanteExportEngine {
         text: String,
         textColorHex: String,
         textBgHex: String?,
+        textOutlineHex: String?,
         textSizeSp: Float,
         resolutionScale: Float,
         maxFrameWidth: Int,
+        maxFrameHeight: Int,
     ): Bitmap {
+        val safeText = text.ifBlank { " " }
+        val safeMaxFrameW = maxFrameWidth.coerceAtLeast(64)
+        val safeMaxFrameH = maxFrameHeight.coerceIn(360, 3840)
         val fontSizePx = (textSizeSp.coerceIn(12f, 64f) * 2.2f * resolutionScale).coerceAtLeast(18f)
-        val padH = (fontSizePx * 0.55f).toInt().coerceAtLeast(10)
-        val padV = (fontSizePx * 0.30f).toInt().coerceAtLeast(6)
+        val padH = (fontSizePx * 0.55f).toInt().coerceAtLeast(12)
+        val padV = (fontSizePx * 0.30f).toInt().coerceAtLeast(8)
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = safeParseColorInt(textColorHex)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textSize = fontSizePx
         }
-        val maxTextWidth = ((maxFrameWidth * 0.84f).toInt() - padH * 2).coerceAtLeast(80)
-        val desiredLineWidth = textPaint.measureText(text).toInt().coerceIn(24, maxTextWidth)
-        val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, desiredLineWidth)
+        val maxTextWidth = ((safeMaxFrameW * 0.84f).toInt() - padH * 2).coerceAtLeast(80)
+        val desiredLineWidth = textPaint.measureText(safeText).toInt().coerceIn(24, maxTextWidth)
+        val layout = StaticLayout.Builder.obtain(safeText, 0, safeText.length, textPaint, desiredLineWidth)
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
             .setIncludePad(false)
             .build()
@@ -902,8 +941,8 @@ object DanteExportEngine {
         for (i in 0 until layout.lineCount) {
             maxLineW = max(maxLineW, layout.getLineWidth(i))
         }
-        val width = (maxLineW + padH * 2f).toInt().coerceIn(32, maxFrameWidth)
-        val height = (layout.height + padV * 2f).toInt().coerceIn(24, 1920)
+        val width = (maxLineW + padH * 2f).toInt().coerceIn(32, safeMaxFrameW)
+        val height = (layout.height + padV * 2f).toInt().coerceIn(24, safeMaxFrameH)
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
 
@@ -916,6 +955,19 @@ object DanteExportEngine {
         }
         canvas.save()
         canvas.translate((width - layout.width) / 2f, padV.toFloat())
+        if (!textOutlineHex.isNullOrBlank()) {
+            val strokePaint = TextPaint(textPaint).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (fontSizePx * 0.14f).coerceIn(2f, 10f)
+                strokeJoin = Paint.Join.ROUND
+                color = safeParseColorInt(textOutlineHex, 0xFF000000.toInt())
+            }
+            val outlineLayout = StaticLayout.Builder.obtain(safeText, 0, safeText.length, strokePaint, desiredLineWidth)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setIncludePad(false)
+                .build()
+            outlineLayout.draw(canvas)
+        }
         layout.draw(canvas)
         canvas.restore()
         return bmp
@@ -955,6 +1007,25 @@ object DanteExportEngine {
         val baseline = (size / 2f) - (fm.ascent + fm.descent) / 2f
         canvas.drawText(label, size / 2f, baseline, paint)
         return bmp
+    }
+
+    private fun sourceVideoCodecMatches(context: Context, uriString: String, targetMime: String): Boolean {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, Uri.parse(uriString), null)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    return mime.equals(targetMime, ignoreCase = true)
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun publishToGallery(context: Context, file: File, projectName: String): String? {

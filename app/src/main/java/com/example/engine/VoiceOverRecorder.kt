@@ -6,8 +6,7 @@ import android.os.Build
 import java.io.File
 
 /**
- * Manual Start/Stop voice-over recorder.
- * FIXES Dante-cut audit bug: original StudioActionSheet hardcoded a 2.5s setTimeout!
+ * Manual Start/Stop voice-over recorder with leak-safe MediaRecorder cleanup.
  */
 class VoiceOverRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
@@ -26,14 +25,20 @@ class VoiceOverRecorder(private val context: Context) {
             @Suppress("DEPRECATION")
             MediaRecorder()
         }
-        mr.setAudioSource(MediaRecorder.AudioSource.MIC)
-        mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-        mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-        mr.setAudioEncodingBitRate(128_000)
-        mr.setAudioSamplingRate(44_100)
-        mr.setOutputFile(output.absolutePath)
-        mr.prepare()
-        mr.start()
+        try {
+            mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            mr.setAudioEncodingBitRate(128_000)
+            mr.setAudioSamplingRate(44_100)
+            mr.setOutputFile(output.absolutePath)
+            mr.prepare()
+            mr.start()
+        } catch (e: Exception) {
+            runCatching { mr.release() }
+            runCatching { if (output.exists()) output.delete() }
+            throw e
+        }
         recorder = mr
         currentFile = output
         startTimeMs = System.currentTimeMillis()
@@ -46,9 +51,14 @@ class VoiceOverRecorder(private val context: Context) {
         val durationMs = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(500L)
         recorder = null
         currentFile = null
-        runCatching { mr.stop() }
+        val stopOk = runCatching { mr.stop() }.isSuccess
         runCatching { mr.release() }
-        return if (file.exists() && file.length() > 0L) file to (durationMs * 1000L) else null
+        return if (stopOk && file.exists() && file.length() > 0L) {
+            file to (durationMs * 1000L)
+        } else {
+            runCatching { if (file.exists()) file.delete() }
+            null
+        }
     }
 
     fun stopAndDiscard() {

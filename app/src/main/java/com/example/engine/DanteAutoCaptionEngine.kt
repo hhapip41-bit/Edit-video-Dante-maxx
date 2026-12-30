@@ -46,13 +46,17 @@ enum class CaptionStyle(
     val label: String,
     val textColorHex: String,
     val bgHex: String?,
+    val outlineHex: String? = null,
     val sizeSp: Float,
     val posY: Float,
 ) {
-    CLASSIC_PILL("Putih Pill", "#FFFFFF", "#AA0A0A0D", 22f, 0.80f),
-    BOLD_YELLOW("Kuning Viral", "#FACC15", "#AA0A0A0D", 24f, 0.78f),
-    CYAN_NEON("Cyan Neon", "#22D3EE", "#CC05080D", 22f, 0.80f),
-    CLEAN_WHITE("Polos Bersih", "#FFFFFF", null, 24f, 0.82f),
+    CLASSIC_PILL("Putih Pill", "#FFFFFF", "#AA0A0A0D", null, 22f, 0.80f),
+    BOLD_YELLOW("Kuning Viral", "#FACC15", "#AA0A0A0D", "#000000", 24f, 0.78f),
+    OUTLINE_POP("Outline Tebal", "#FFFFFF", null, "#000000", 26f, 0.78f),
+    KARAOKE_NEON("Karaoke Hijau", "#4ADE80", "#CC05080D", "#000000", 24f, 0.79f),
+    CYAN_NEON("Cyan Neon", "#22D3EE", "#CC05080D", null, 22f, 0.80f),
+    HIGHLIGHT_ORANGE("Pop Oranye", "#FFFFFF", "#E6EA580C", null, 23f, 0.78f),
+    CLEAN_WHITE("Polos Bersih", "#FFFFFF", null, null, 24f, 0.82f),
 }
 
 data class SpeechCapability(
@@ -435,8 +439,10 @@ object DanteAutoCaptionEngine {
             }
 
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return Result.failure(IllegalStateException("Format audio tidak dikenali."))
-            var srcSampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
-            var srcChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+            var srcSampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000) else 44100
+            var srcChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8) else 1
+            var isFloatPcm = format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
 
             extractor.selectTrack(audioTrackIndex)
             if (inUs > 0L) {
@@ -452,6 +458,7 @@ object DanteAutoCaptionEngine {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var tryAgainCount = 0
             var writtenSamples = 0L
             var resamplePhase = 0.0
             val outBytes = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
@@ -478,30 +485,37 @@ object DanteAutoCaptionEngine {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        tryAgainCount = 0
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                            srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
                         }
+                        isFloatPcm = outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                            outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT
                     }
                     outIdx >= 0 -> {
+                        tryAgainCount = 0
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0 && info.presentationTimeUs >= inUs - 100_000L) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val shortCount = info.size / 2
-                            val frameCount = shortCount / max(1, srcChannels)
-                            val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val safeOffset = info.offset.coerceIn(0, outBuf.capacity())
+                            val safeLimit = (info.offset + info.size).coerceIn(safeOffset, outBuf.capacity())
+                            outBuf.position(safeOffset)
+                            outBuf.limit(safeLimit)
+                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                            val safeCh = max(1, srcChannels)
+                            val bytesPerSample = if (isFloatPcm) 4 else 2
+                            val frameCount = (outBuf.remaining() / (bytesPerSample * safeCh)).coerceAtLeast(0)
                             val mono = ShortArray(frameCount)
                             for (f in 0 until frameCount) {
-                                var sum = 0
-                                val base = f * srcChannels
-                                for (c in 0 until srcChannels) {
-                                    sum += shortBuf.get(base + c).toInt()
+                                var sum = 0f
+                                for (c in 0 until safeCh) {
+                                    val s = if (isFloatPcm) outBuf.float * 32767f else outBuf.short.toFloat()
+                                    sum += if (s.isFinite()) s else 0f
                                 }
-                                mono[f] = (sum / srcChannels).coerceIn(-32768, 32767).toShort()
+                                mono[f] = (sum / safeCh).toInt().coerceIn(-32768, 32767).toShort()
                             }
 
                             val step = srcSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
@@ -527,7 +541,9 @@ object DanteAutoCaptionEngine {
                         }
                     }
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (inputDone) break
+                        tryAgainCount++
+                        if (inputDone && tryAgainCount >= 20) outputDone = true
+                        if (tryAgainCount >= 200) outputDone = true
                     }
                 }
             }
@@ -545,5 +561,17 @@ object DanteAutoCaptionEngine {
             runCatching { codec?.release() }
             runCatching { extractor.release() }
         }
+    }
+
+    private val FILLER_REGEX = Regex("""\b(eh+|em+|emm+|anu|ee+|um+|uh+|er+|hmm+)\b""", RegexOption.IGNORE_CASE)
+
+    /** Removes common Indonesian & English spoken filler words from transcript/caption text. */
+    fun stripFillerWords(text: String): String {
+        return text
+            .replace(FILLER_REGEX, "")
+            .replace(Regex("""\s+"""), " ")
+            .replace(Regex("""\s+([,.!?])"""), "$1")
+            .replace(Regex("""^[,.!?\s]+"""), "")
+            .trim()
     }
 }

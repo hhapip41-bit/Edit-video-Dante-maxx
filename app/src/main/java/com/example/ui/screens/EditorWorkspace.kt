@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
 import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -60,6 +62,7 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Opacity
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TextFields
@@ -76,6 +79,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -94,7 +98,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.RenderEffect
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -102,6 +110,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -111,7 +120,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.data.model.AspectPreset
 import com.example.data.model.MediaKind
@@ -367,7 +375,10 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     // Bind ALL active audio tracks simultaneously (up to 6 synchronized tracks!)
     val audioPlayheadBucket = if (state.isPlaying) 0L else state.playheadUs / 60_000L
     val audioBindKey = remember(activeAudioClips, state.tracks, state.isPlaying, audioPlayheadBucket) {
-        activeAudioClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}" } + "|${state.isPlaying}|$audioPlayheadBucket"
+        activeAudioClips.joinToString(";") { clip ->
+            val muted = state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+            "${clip.id}|${clip.studioJson}|${clip.volume}|${clip.speed}|$muted"
+        } + "|${state.isPlaying}|$audioPlayheadBucket"
     }
     LaunchedEffect(audioBindKey) {
         val specs = activeAudioClips.mapNotNull { clip ->
@@ -388,7 +399,10 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     // Bind ALL active video overlay (PiP) clips with live Chroma Key!
     val overlayPlayheadBucket = if (state.isPlaying) 0L else state.playheadUs / 60_000L
     val overlayBindKey = remember(activeOverlayClips, state.tracks, state.isPlaying, overlayPlayheadBucket) {
-        activeOverlayClips.joinToString(";") { "${it.id}|${it.studioJson}|${it.volume}|${it.speed}|${it.opacity}" } + "|${state.isPlaying}|$overlayPlayheadBucket"
+        activeOverlayClips.joinToString(";") { clip ->
+            val muted = state.tracks.firstOrNull { it.id == clip.trackId }?.muted ?: false
+            "${clip.id}|${clip.studioJson}|${clip.volume}|${clip.speed}|${clip.opacity}|$muted"
+        } + "|${state.isPlaying}|$overlayPlayheadBucket"
     }
     LaunchedEffect(overlayBindKey) {
         val specs = activeOverlayClips.mapNotNull { clip ->
@@ -406,17 +420,24 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
         previewEngine.bindOverlayVideoClips(specs, state.playheadUs, state.isPlaying)
     }
 
-    // SINGLE master-clock poll loop during playback (replaces conflicting JS setInterval!)
+    // SINGLE master-clock poll loop during playback (avoids stale playhead closure on photos/gaps!)
+    val latestPlayheadUs by rememberUpdatedState(state.playheadUs)
+    val latestDurationUs by rememberUpdatedState(state.durationUs)
     LaunchedEffect(state.isPlaying, activeVideoClip?.id, activeMedia?.kind) {
         if (!state.isPlaying) return@LaunchedEffect
         val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
+        var lastTickMs = SystemClock.elapsedRealtime()
         while (true) {
             delay(33L)
+            val nowMs = SystemClock.elapsedRealtime()
+            val dtUs = ((nowMs - lastTickMs).coerceIn(1L, 120L)) * 1000L
+            lastTickMs = nowMs
             if (isVideo) {
-                viewModel.syncPlayheadFromEngine(previewEngine.currentTimelinePositionUs(state.playheadUs))
+                viewModel.syncPlayheadFromEngine(previewEngine.currentTimelinePositionUs(latestPlayheadUs))
             } else {
-                val next = state.playheadUs + 33_333L
-                if (next >= state.durationUs) {
+                val next = latestPlayheadUs + dtUs
+                val totalDur = latestDurationUs
+                if (totalDur <= 0L || next >= totalDur) {
                     viewModel.onActiveClipPlaybackEnded()
                     break
                 } else {
@@ -464,12 +485,14 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             shape = RoundedCornerShape(999.dp),
                             color = DanteSurfaceAlt,
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(999.dp))
                                 .border(1.dp, DanteLine, RoundedCornerShape(999.dp))
                                 .clickable { resolutionMenuOpen = true },
                         ) {
+                            val shortSide = minOf(project?.width ?: 1080, project?.height ?: 1920)
                             Text(
-                                text = "${project?.height ?: 1920}p · ${project?.fpsNum ?: 30}fps",
+                                text = "${shortSide}p · ${project?.fpsNum ?: 30}fps",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = DanteText,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -533,30 +556,41 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                     val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                     val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
-                    // Single Persistent Media3 PlayerView (kept mounted across video clips)
+                    // Single Persistent TextureView (avoids Media3 SurfaceView + setVideoEffects freezes!)
                     val isVideo = activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.VIDEO
                     if (isVideo) {
+                        val mainColorEffect = rememberColorRenderEffect(
+                            brightness = activeStudio.brightness,
+                            contrast = activeStudio.contrast,
+                            saturation = activeStudio.saturation,
+                        )
+                        val mainScaleX = activeStudio.scaleX * keyframeScaleMultiplier * transitionVisual.zoom * if (activeStudio.flipH) -1f else 1f
+                        val mainScaleY = activeStudio.scaleY * keyframeScaleMultiplier * transitionVisual.zoom * if (activeStudio.flipV) -1f else 1f
                         AndroidView(
                             factory = { ctx ->
-                                PlayerView(ctx).apply {
-                                    useController = false
-                                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                                    setKeepContentOnPlayerReset(true)
-                                    player = previewEngine.player
+                                TextureView(ctx).apply {
+                                    isOpaque = false
+                                    previewEngine.attachMainTexture(this)
                                 }
                             },
-                            update = { pv ->
-                                if (pv.player !== previewEngine.player) pv.player = previewEngine.player
+                            update = { tv ->
+                                previewEngine.attachMainTexture(tv)
+                            },
+                            onRelease = { tv ->
+                                previewEngine.detachMainTexture(tv)
                             },
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    scaleX = keyframeScaleMultiplier * transitionVisual.zoom
-                                    scaleY = keyframeScaleMultiplier * transitionVisual.zoom
+                                    scaleX = mainScaleX
+                                    scaleY = mainScaleY
                                     translationX = transitionVisual.shiftFractionX * canvasW
-                                    rotationZ = keyframeRotationDelta
-                                }
-                                .alpha(keyframeOpacity * transitionVisual.alpha),
+                                    rotationZ = activeStudio.rotation + keyframeRotationDelta
+                                    alpha = keyframeOpacity * transitionVisual.alpha
+                                    if (mainColorEffect != null) {
+                                        renderEffect = mainColorEffect
+                                    }
+                                },
                         )
                     } else if (activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.IMAGE) {
                         val colorFilter = remember(activeStudio.brightness, activeStudio.contrast, activeStudio.saturation) {
@@ -669,6 +703,11 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     .clickable { viewModel.selectClip(ovClip.id) },
                             ) {
                                 if (isOvVideo) {
+                                    val ovColorEffect = rememberColorRenderEffect(
+                                        brightness = os.brightness,
+                                        contrast = os.contrast,
+                                        saturation = os.saturation,
+                                    )
                                     AndroidView(
                                         factory = { ctx ->
                                             TextureView(ctx).apply {
@@ -682,7 +721,13 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                         onRelease = { tv ->
                                             previewEngine.detachOverlayTexture(ovClip.id, tv)
                                         },
-                                        modifier = Modifier.fillMaxSize(),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                if (ovColorEffect != null) {
+                                                    renderEffect = ovColorEffect
+                                                }
+                                            },
                                     )
                                 } else if (os.chromaEnabled) {
                                     var keyedBitmap by remember(ovClip.id) { mutableStateOf<Bitmap?>(null) }
@@ -730,70 +775,119 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                         }
                     }
 
-                    // Draggable Text Overlays
+                    // Draggable Text Overlays (keyed + local drag delta to avoid stale closures & DB thrashing)
                     activeTexts.forEach { textClip ->
-                        val ts = TimelineEngine.parseStudio(textClip)
-                        val xPx = (ts.posX * canvasW).roundToInt()
-                        val yPx = (ts.posY * canvasH).roundToInt()
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(xPx - 80, yPx - 28) }
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color(safeParseColorInt(ts.textBgHex, 0x880A0A0D.toInt())))
-                                .border(
-                                    width = if (textClip.id == state.selectedClipId) 1.5.dp else 0.dp,
-                                    color = if (textClip.id == state.selectedClipId) DanteCyan else Color.Transparent,
-                                    shape = RoundedCornerShape(6.dp),
-                                )
-                                .pointerInput(textClip.id) {
-                                    detectDragGestures { change, drag ->
-                                        change.consume()
-                                        val nextX = (ts.posX + drag.x / canvasW).coerceIn(0.08f, 0.92f)
-                                        val nextY = (ts.posY + drag.y / canvasH).coerceIn(0.08f, 0.92f)
-                                        viewModel.moveOverlayClip(textClip.id, nextX, nextY)
+                        key(textClip.id) {
+                            val ts = remember(textClip.studioJson) { TimelineEngine.parseStudio(textClip) }
+                            val latestPosX by rememberUpdatedState(ts.posX)
+                            val latestPosY by rememberUpdatedState(ts.posY)
+                            var dragDeltaX by remember { mutableFloatStateOf(0f) }
+                            var dragDeltaY by remember { mutableFloatStateOf(0f) }
+                            val xPx = (ts.posX * canvasW + dragDeltaX).roundToInt()
+                            val yPx = (ts.posY * canvasH + dragDeltaY).roundToInt()
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(xPx - 80, yPx - 28) }
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(safeParseColorInt(ts.textBgHex, 0x880A0A0D.toInt())))
+                                    .border(
+                                        width = if (textClip.id == state.selectedClipId) 1.5.dp else 0.dp,
+                                        color = if (textClip.id == state.selectedClipId) DanteCyan else Color.Transparent,
+                                        shape = RoundedCornerShape(6.dp),
+                                    )
+                                    .pointerInput(textClip.id, canvasW, canvasH) {
+                                        detectDragGestures(
+                                            onDragEnd = {
+                                                val nextX = (latestPosX + dragDeltaX / canvasW).coerceIn(0.08f, 0.92f)
+                                                val nextY = (latestPosY + dragDeltaY / canvasH).coerceIn(0.08f, 0.92f)
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                                viewModel.moveOverlayClip(textClip.id, nextX, nextY)
+                                            },
+                                            onDragCancel = {
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                            },
+                                        ) { change, drag ->
+                                            change.consume()
+                                            dragDeltaX += drag.x
+                                            dragDeltaY += drag.y
+                                        }
                                     }
+                                    .clickable { viewModel.selectClip(textClip.id) }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                val labelText = ts.textContent ?: textClip.name
+                                val labelSize = (ts.textSizeSp * 0.65f).sp
+                                if (!ts.textOutlineHex.isNullOrBlank()) {
+                                    Text(
+                                        text = labelText,
+                                        color = Color(safeParseColorInt(ts.textOutlineHex, 0xFF000000.toInt())),
+                                        fontSize = labelSize,
+                                        fontWeight = FontWeight.Bold,
+                                        softWrap = true,
+                                        maxLines = 4,
+                                        style = TextStyle(drawStyle = Stroke(width = 6f, join = StrokeJoin.Round)),
+                                    )
                                 }
-                                .clickable { viewModel.selectClip(textClip.id) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text(
-                                text = ts.textContent ?: textClip.name,
-                                color = Color(safeParseColorInt(ts.textColorHex)),
-                                fontSize = (ts.textSizeSp * 0.65f).sp,
-                                fontWeight = FontWeight.Bold,
-                            )
+                                Text(
+                                    text = labelText,
+                                    color = Color(safeParseColorInt(ts.textColorHex)),
+                                    fontSize = labelSize,
+                                    fontWeight = FontWeight.Bold,
+                                    softWrap = true,
+                                    maxLines = 4,
+                                )
+                            }
                         }
                     }
 
-                    // Draggable Sticker Overlays
+                    // Draggable Sticker Overlays (keyed + local drag delta)
                     activeStickers.forEach { stClip ->
-                        val ss = TimelineEngine.parseStudio(stClip)
-                        val stickerInfo = StickerItem.entries.firstOrNull { it.id == ss.stickerId } ?: StickerItem.STAR
-                        val bgCol = Color(safeParseColorInt(stickerInfo.colorHex))
-                        val xPx = (ss.posX * canvasW).roundToInt()
-                        val yPx = (ss.posY * canvasH).roundToInt()
-                        Box(
-                            modifier = Modifier
-                                .offset { IntOffset(xPx - 44, yPx - 22) }
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(bgCol)
-                                .border(
-                                    width = if (stClip.id == state.selectedClipId) 2.dp else 0.dp,
-                                    color = Color.White,
-                                    shape = RoundedCornerShape(10.dp),
-                                )
-                                .pointerInput(stClip.id) {
-                                    detectDragGestures { change, drag ->
-                                        change.consume()
-                                        val nextX = (ss.posX + drag.x / canvasW).coerceIn(0.08f, 0.92f)
-                                        val nextY = (ss.posY + drag.y / canvasH).coerceIn(0.08f, 0.92f)
-                                        viewModel.moveOverlayClip(stClip.id, nextX, nextY)
+                        key(stClip.id) {
+                            val ss = remember(stClip.studioJson) { TimelineEngine.parseStudio(stClip) }
+                            val latestPosX by rememberUpdatedState(ss.posX)
+                            val latestPosY by rememberUpdatedState(ss.posY)
+                            var dragDeltaX by remember { mutableFloatStateOf(0f) }
+                            var dragDeltaY by remember { mutableFloatStateOf(0f) }
+                            val stickerInfo = StickerItem.entries.firstOrNull { it.id == ss.stickerId } ?: StickerItem.STAR
+                            val bgCol = Color(safeParseColorInt(stickerInfo.colorHex))
+                            val xPx = (ss.posX * canvasW + dragDeltaX).roundToInt()
+                            val yPx = (ss.posY * canvasH + dragDeltaY).roundToInt()
+                            Box(
+                                modifier = Modifier
+                                    .offset { IntOffset(xPx - 44, yPx - 22) }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(bgCol)
+                                    .border(
+                                        width = if (stClip.id == state.selectedClipId) 2.dp else 0.dp,
+                                        color = Color.White,
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    .pointerInput(stClip.id, canvasW, canvasH) {
+                                        detectDragGestures(
+                                            onDragEnd = {
+                                                val nextX = (latestPosX + dragDeltaX / canvasW).coerceIn(0.08f, 0.92f)
+                                                val nextY = (latestPosY + dragDeltaY / canvasH).coerceIn(0.08f, 0.92f)
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                                viewModel.moveOverlayClip(stClip.id, nextX, nextY)
+                                            },
+                                            onDragCancel = {
+                                                dragDeltaX = 0f
+                                                dragDeltaY = 0f
+                                            },
+                                        ) { change, drag ->
+                                            change.consume()
+                                            dragDeltaX += drag.x
+                                            dragDeltaY += drag.y
+                                        }
                                     }
-                                }
-                                .clickable { viewModel.selectClip(stClip.id) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text(stickerInfo.label, color = DanteOnCyan, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                    .clickable { viewModel.selectClip(stClip.id) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(stickerInfo.label, color = DanteOnCyan, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -875,7 +969,8 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             exportState = exportState,
                             isBusy = isBusy,
                             onClose = { viewModel.setActiveTool(null) },
-                            onUpdateSelected = viewModel::updateSelectedClip,
+                            onUpdateSelected = { fn -> viewModel.updateSelectedClip(pushHistory = true, transform = fn) },
+                            onUpdateSelectedLive = { fn -> viewModel.updateSelectedClip(pushHistory = false, transform = fn) },
                             onApplyFilter = viewModel::applyFilterToSelected,
                             onRemoveBackground = viewModel::removeBackgroundFromSelectedPhoto,
                             onSetTransition = viewModel::setClipTransition,
@@ -899,6 +994,18 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             onAddCaptionSegments = { segs, st -> viewModel.addCaptionSegments(segs, st, toastPrefix = "Dikte") },
                             onImportSrt = viewModel::importSrtFile,
                             onExportSrt = viewModel::exportCaptionsToSrt,
+                            onDetectBeats = viewModel::detectBeatsOnSelectedClip,
+                            onAutoAlignToBeats = viewModel::autoAlignClipsToBeats,
+                            onRemoveSilence = viewModel::removeSilenceOnSelectedClip,
+                            onConvertLongToShort = viewModel::convertLongToShort,
+                            onSynthesizeTts = viewModel::synthesizeTtsToTimeline,
+                            onAnalyzeVoiceFile = viewModel::analyzeVoiceSampleUri,
+                            onAnalyzeVoiceRecording = viewModel::analyzeVoiceSampleFile,
+                            onClearVoiceProfile = viewModel::clearVoiceProfile,
+                            onUpdateCaptionText = viewModel::updateCaptionClipText,
+                            onDeleteCaption = viewModel::deleteCaptionClip,
+                            onStripFillers = viewModel::stripFillerWordsFromCaptions,
+                            onSeekToTime = viewModel::seekToTimelineUs,
                             onStartExport = viewModel::startExport,
                             onCancelExport = viewModel::cancelExport,
                             onResetExport = viewModel::resetExportState,
@@ -980,6 +1087,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                         DockItem("Stiker", Icons.Rounded.EmojiEmotions) { viewModel.setActiveTool(EditorTool.STICKER) },
                         DockItem("Transisi", Icons.Rounded.SwapHoriz) { viewModel.setActiveTool(EditorTool.TRANSITION) },
                         DockItem("Rekam", Icons.Rounded.Mic) { viewModel.setActiveTool(EditorTool.VOICEOVER) },
+                        DockItem("TTS", Icons.Rounded.RecordVoiceOver) { viewModel.setActiveTool(EditorTool.TTS) },
                         DockItem("Rasio", Icons.Rounded.AspectRatio) { viewModel.setActiveTool(EditorTool.RATIO) },
                         DockItem("Duplikat", Icons.Rounded.FileCopy) { viewModel.duplicateSelectedClip() },
                         DockItem("Hapus", Icons.Rounded.Delete) { viewModel.deleteSelectedClip() },
@@ -1082,3 +1190,35 @@ private fun decodeDownsampledBitmap(
     }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
 }.getOrNull()
+
+@Composable
+private fun rememberColorRenderEffect(
+    brightness: Float,
+    contrast: Float,
+    saturation: Float,
+): RenderEffect? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+    return remember(brightness, contrast, saturation) {
+        val b = brightness.coerceIn(-1f, 1f)
+        val c = contrast.coerceIn(0.5f, 1.8f)
+        val s = saturation.coerceIn(0f, 2f)
+        if (kotlin.math.abs(b) < 0.005f && kotlin.math.abs(c - 1f) < 0.005f && kotlin.math.abs(s - 1f) < 0.005f) {
+            null
+        } else {
+            val satMatrix = android.graphics.ColorMatrix().apply { setSaturation(s) }
+            val bOffset = b * 255f + (1f - c) * 128f
+            val bcMatrix = android.graphics.ColorMatrix(
+                floatArrayOf(
+                    c, 0f, 0f, 0f, bOffset,
+                    0f, c, 0f, 0f, bOffset,
+                    0f, 0f, c, 0f, bOffset,
+                    0f, 0f, 0f, 1f, 0f,
+                )
+            )
+            bcMatrix.preConcat(satMatrix)
+            android.graphics.RenderEffect.createColorFilterEffect(
+                android.graphics.ColorMatrixColorFilter(bcMatrix)
+            ).asComposeRenderEffect()
+        }
+    }
+}

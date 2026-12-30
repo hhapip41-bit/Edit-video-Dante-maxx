@@ -65,7 +65,7 @@ class DanteChromaKeyEffect(
             val scale = minOf(1f, maxSide.toFloat() / max(src.width, src.height).coerceAtLeast(1))
             val w = (src.width * scale).toInt().coerceAtLeast(1)
             val h = (src.height * scale).toInt().coerceAtLeast(1)
-            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(src, w, h, true) else src.copy(Bitmap.Config.ARGB_8888, false)
+            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(src, w, h, true) else (src.copy(Bitmap.Config.ARGB_8888, false) ?: return src)
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val pixels = IntArray(w * h)
             scaled.getPixels(pixels, 0, w, 0, 0, w, h)

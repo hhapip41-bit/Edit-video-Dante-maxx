@@ -2,6 +2,7 @@ package com.example.engine
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
@@ -64,16 +65,17 @@ private class ManagedOverlaySlot(
     var lastAudioSig: String = "",
     var lastEffectSig: String = "",
     var hasActiveEffects: Boolean = false,
+    var pendingFxRunnable: Runnable? = null,
     var attachedTextureRef: WeakReference<TextureView>? = null,
 )
 
 /**
  * Multi-track synchronized Media3 ExoPlayer engine:
- * - Single persistent master-clock player for the primary video track (sole audio-focus owner).
- * - Dynamic pool (up to 6 simultaneous tracks) for BGM / voice-over / SFX audio tracks.
- * - Dynamic pool (up to 3 simultaneous layers) for video PiP overlays with live Chroma Key.
- * - Prevents TextureView rebind loops, avoids spinning up GL effect pipelines when unused,
- *   and enables MediaCodec decoder fallback across Android 10-17 hardware decoders.
+ * - Single persistent master-clock player (TextureView-backed for zero-freeze GPU effects on API 31+).
+ * - Dynamic audio pool (up to 6 simultaneous tracks, audio-focus safe).
+ * - Dynamic video overlay pool (up to 3 simultaneous PiP layers, idempotent TextureView attach).
+ * - Debounces GL effect pipeline rebuilds (Chroma Key / API 24-30 color effects) to prevent
+ *   Media3 VideoFrameProcessor crashes and stalls while dragging sliders!
  */
 @UnstableApi
 class DantePreviewEngine(private val context: Context) {
@@ -84,6 +86,9 @@ class DantePreviewEngine(private val context: Context) {
     private val audioSlots = linkedMapOf<String, ManagedAudioSlot>()
     private val overlaySlots = linkedMapOf<String, ManagedOverlaySlot>()
     private val pendingOverlayTextures = mutableMapOf<String, WeakReference<TextureView>>()
+
+    private var mainTextureRef: WeakReference<TextureView>? = null
+    private var mainPendingFxRunnable: Runnable? = null
 
     private var currentClipId: String? = null
     private var currentUri: String? = null
@@ -103,8 +108,15 @@ class DantePreviewEngine(private val context: Context) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            // Avoid wedging the master clock if a clip codec fails on older Android hardware.
-            runCatching { player.pause() }
+            // Avoid wedging or crashing if an effect shader or vendor codec fails.
+            runCatching {
+                player.pause()
+                if (mainHasActiveEffects) {
+                    mainHasActiveEffects = false
+                    lastEffectSignature = ""
+                    player.setVideoEffects(emptyList())
+                }
+            }
         }
     }
 
@@ -114,6 +126,19 @@ class DantePreviewEngine(private val context: Context) {
 
     fun setOnClipEnded(callback: () -> Unit) {
         onEndedCallback = callback
+    }
+
+    fun attachMainTexture(textureView: TextureView) {
+        if (mainTextureRef?.get() === textureView) return
+        mainTextureRef = WeakReference(textureView)
+        runCatching { player.setVideoTextureView(textureView) }
+    }
+
+    fun detachMainTexture(textureView: TextureView) {
+        if (mainTextureRef?.get() === textureView) {
+            mainTextureRef = null
+            runCatching { player.clearVideoTextureView(textureView) }
+        }
     }
 
     private fun buildPlayer(eq: DanteEqualizerAudioProcessor, isMaster: Boolean): ExoPlayer {
@@ -163,6 +188,7 @@ class DantePreviewEngine(private val context: Context) {
                 currentClipId = null
                 activeClip = null
                 lastEffectSignature = ""
+                cancelMainPendingFx()
                 runCatching {
                     player.pause()
                     player.clearMediaItems()
@@ -178,6 +204,7 @@ class DantePreviewEngine(private val context: Context) {
         if (uriChanged || clipChanged) {
             currentUri = uriString
             currentClipId = clip.id
+            cancelMainPendingFx()
             val endUs = computeSourceEndUs(clip, studio)
             val item = MediaItem.Builder()
                 .setUri(Uri.parse(uriString))
@@ -193,18 +220,22 @@ class DantePreviewEngine(private val context: Context) {
                 player.prepare()
             }
             lastEffectSignature = ""
+            // Apply initial GL effects immediately on clip change only if needed (e.g. chroma or legacy color).
+            scheduleMainEffects(clip, studio, immediate = true)
         } else if (!isPlaying) {
             val relMs = (sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
             if (abs(player.currentPosition - relMs) > 45L) {
                 player.seekTo(relMs)
             }
+            scheduleMainEffects(clip, studio, immediate = false)
+        } else {
+            scheduleMainEffects(clip, studio, immediate = false)
         }
 
         val localUs = (playheadUs - clip.startUs).coerceIn(0L, clip.durationUs)
         val liveSpeed = TimelineEngine.effectiveSpeed(clip, studio, localUs)
         activeSpeed = liveSpeed
         applyAudioIfChanged(clip, liveSpeed, trackMuted, studio)
-        applyEffectsIfChanged(clip, studio)
         player.playWhenReady = isPlaying
     }
 
@@ -263,12 +294,15 @@ class DantePreviewEngine(private val context: Context) {
             val localUs = (playheadUs - clip.startUs).coerceIn(0L, clip.durationUs)
             val liveSpeed = TimelineEngine.effectiveSpeed(clip, spec.studio, localUs)
             val quantizedSpeed = (liveSpeed * 20f).roundToInt() / 20f
-            val sig = "${clip.volume}|$quantizedSpeed|${spec.trackMuted}|${spec.studio.pitchSemitones}|${spec.studio.gainDb}|${spec.studio.fadeInUs}|${spec.studio.fadeOutUs}|${clip.durationUs}|${spec.studio.eqBandsDb.joinToString(",")}"
+            val sig = "${clip.volume}|$quantizedSpeed|${spec.trackMuted}|${spec.studio.audioFx.name}|${spec.studio.pitchSemitones}|${spec.studio.gainDb}|${spec.studio.fadeInUs}|${spec.studio.fadeOutUs}|${clip.durationUs}|${spec.studio.eqBandsDb.joinToString(",")}"
             if (sig != slot.lastSig) {
                 slot.lastSig = sig
                 val pitch = 2.0.pow((spec.studio.pitchSemitones / 12f).toDouble()).toFloat().coerceIn(0.5f, 2f)
-                slot.player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
-                slot.player.volume = if (spec.trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+                runCatching {
+                    slot.player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
+                    slot.player.volume = if (spec.trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+                }
+                slot.eqProcessor.audioFx = spec.studio.audioFx
                 slot.eqProcessor.gainDb = spec.studio.gainDb.coerceIn(-18f, 18f)
                 slot.eqProcessor.fadeInUs = spec.studio.fadeInUs
                 slot.eqProcessor.fadeOutUs = spec.studio.fadeOutUs
@@ -286,11 +320,6 @@ class DantePreviewEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Attaches a TextureView to an overlay slot ONLY when the view reference actually changes,
-     * preventing MediaCodec surface teardown loops during playback or drag gestures.
-     * Buffers the reference if Compose mounts TextureView before bindOverlayVideoClips runs.
-     */
     fun attachOverlayTexture(clipId: String, textureView: TextureView) {
         val slot = overlaySlots[clipId]
         if (slot == null) {
@@ -322,6 +351,8 @@ class DantePreviewEngine(private val context: Context) {
         val staleIds = overlaySlots.keys.filter { it !in activeIds }
         for (staleId in staleIds) {
             overlaySlots.remove(staleId)?.let { slot ->
+                slot.pendingFxRunnable?.let { mainHandler.removeCallbacks(it) }
+                slot.pendingFxRunnable = null
                 val tv = slot.attachedTextureRef?.get()
                 slot.attachedTextureRef = null
                 runCatching {
@@ -340,7 +371,6 @@ class DantePreviewEngine(private val context: Context) {
                 ManagedOverlaySlot(eq, buildPlayer(eq, isMaster = false))
             }
 
-            // Attach pending TextureView if Compose mounted it before this slot was created.
             val pendingTv = pendingOverlayTextures.remove(clip.id)?.get()
             if (pendingTv != null && slot.attachedTextureRef?.get() !== pendingTv) {
                 slot.attachedTextureRef = WeakReference(pendingTv)
@@ -351,6 +381,8 @@ class DantePreviewEngine(private val context: Context) {
             if (uriChanged) {
                 slot.uri = spec.uriString
                 slot.clipId = clip.id
+                slot.pendingFxRunnable?.let { mainHandler.removeCallbacks(it) }
+                slot.pendingFxRunnable = null
                 val endUs = computeSourceEndUs(clip, spec.studio)
                 val item = MediaItem.Builder()
                     .setUri(Uri.parse(spec.uriString))
@@ -366,39 +398,34 @@ class DantePreviewEngine(private val context: Context) {
                     slot.player.prepare()
                 }
                 slot.lastEffectSig = ""
-            } else if (!isPlaying) {
-                val relMs = (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
-                if (abs(slot.player.currentPosition - relMs) > 65L) {
-                    slot.player.seekTo(relMs)
+                scheduleOverlayEffects(slot, spec.studio, immediate = true)
+            } else {
+                if (!isPlaying) {
+                    val relMs = (spec.sourceSeekUs - clip.inUs).coerceAtLeast(0L) / 1000L
+                    if (abs(slot.player.currentPosition - relMs) > 65L) {
+                        slot.player.seekTo(relMs)
+                    }
                 }
+                scheduleOverlayEffects(slot, spec.studio, immediate = false)
             }
 
             val localUs = (playheadUs - clip.startUs).coerceIn(0L, clip.durationUs)
             val liveSpeed = TimelineEngine.effectiveSpeed(clip, spec.studio, localUs)
             val quantizedSpeed = (liveSpeed * 20f).roundToInt() / 20f
-            val audioSig = "${clip.volume}|$quantizedSpeed|${spec.trackMuted}|${spec.studio.pitchSemitones}|${spec.studio.gainDb}|${spec.studio.fadeInUs}|${spec.studio.fadeOutUs}"
+            val audioSig = "${clip.volume}|$quantizedSpeed|${spec.trackMuted}|${spec.studio.audioFx.name}|${spec.studio.pitchSemitones}|${spec.studio.gainDb}|${spec.studio.fadeInUs}|${spec.studio.fadeOutUs}|${spec.studio.eqBandsDb.joinToString(",")}"
             if (audioSig != slot.lastAudioSig) {
                 slot.lastAudioSig = audioSig
                 val pitch = 2.0.pow((spec.studio.pitchSemitones / 12f).toDouble()).toFloat().coerceIn(0.5f, 2f)
-                slot.player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
-                slot.player.volume = if (spec.trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+                runCatching {
+                    slot.player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
+                    slot.player.volume = if (spec.trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+                }
+                slot.eqProcessor.audioFx = spec.studio.audioFx
                 slot.eqProcessor.gainDb = spec.studio.gainDb.coerceIn(-18f, 18f)
                 slot.eqProcessor.fadeInUs = spec.studio.fadeInUs
                 slot.eqProcessor.fadeOutUs = spec.studio.fadeOutUs
                 slot.eqProcessor.clipDurationUs = (clip.durationUs * quantizedSpeed).toLong()
                 slot.eqProcessor.setBandsDb(spec.studio.eqBandsDb.toFloatArray())
-            }
-
-            // Only invoke Media3 setVideoEffects when effects are actually used (or clearing prior effects)
-            // to avoid spinning up a heavy OpenGL pipeline for plain video overlays!
-            val fxSig = fxSignature(spec.studio, includeTransform = false)
-            if (fxSig != slot.lastEffectSig) {
-                slot.lastEffectSig = fxSig
-                val fxList = buildColorAndChromaEffects(spec.studio, isOverlay = true)
-                if (fxList.isNotEmpty() || slot.hasActiveEffects) {
-                    slot.hasActiveEffects = fxList.isNotEmpty()
-                    runCatching { slot.player.setVideoEffects(fxList) }
-                }
             }
             slot.player.playWhenReady = isPlaying
         }
@@ -429,13 +456,16 @@ class DantePreviewEngine(private val context: Context) {
 
     private fun applyAudioIfChanged(clip: ClipEntity, liveSpeed: Float, trackMuted: Boolean, studio: StudioParams) {
         val quantizedSpeed = (liveSpeed * 20f).roundToInt() / 20f
-        val sig = "${clip.volume}|$quantizedSpeed|$trackMuted|${studio.pitchSemitones}|${studio.gainDb}|${studio.fadeInUs}|${studio.fadeOutUs}|${clip.durationUs}|${studio.eqBandsDb.joinToString(",")}"
+        val sig = "${clip.volume}|$quantizedSpeed|$trackMuted|${studio.audioFx.name}|${studio.pitchSemitones}|${studio.gainDb}|${studio.fadeInUs}|${studio.fadeOutUs}|${clip.durationUs}|${studio.eqBandsDb.joinToString(",")}"
         if (sig == lastAudioSignature) return
         lastAudioSignature = sig
 
         val pitch = 2.0.pow((studio.pitchSemitones / 12f).toDouble()).toFloat().coerceIn(0.5f, 2f)
-        player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
-        player.volume = if (trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+        runCatching {
+            player.playbackParameters = PlaybackParameters(quantizedSpeed.coerceIn(0.25f, 4f), pitch)
+            player.volume = if (trackMuted) 0f else clip.volume.coerceIn(0f, 1f)
+        }
+        eqProcessor.audioFx = studio.audioFx
         eqProcessor.gainDb = studio.gainDb.coerceIn(-18f, 18f)
         eqProcessor.fadeInUs = studio.fadeInUs
         eqProcessor.fadeOutUs = studio.fadeOutUs
@@ -443,33 +473,98 @@ class DantePreviewEngine(private val context: Context) {
         eqProcessor.setBandsDb(studio.eqBandsDb.toFloatArray())
     }
 
-    private fun fxSignature(studio: StudioParams, includeTransform: Boolean): String {
-        val b = (studio.brightness.coerceIn(-1f, 1f) * 1000f).roundToInt() / 1000f
-        val c = (studio.contrast.coerceIn(0.5f, 1.8f) * 1000f).roundToInt() / 1000f
-        val s = (studio.saturation.coerceIn(0f, 2f) * 1000f).roundToInt() / 1000f
+    private fun cancelMainPendingFx() {
+        mainPendingFxRunnable?.let { mainHandler.removeCallbacks(it) }
+        mainPendingFxRunnable = null
+    }
+
+    /**
+     * On Android 12+ (API 31+), color/brightness/contrast/saturation/transform/opacity run via
+     * GPU Compose RenderEffect on TextureView at 120fps without ever touching Media3's GL pipeline!
+     * Only Chroma Key (and legacy API 24-30 color adjustments) use debounced setVideoEffects.
+     */
+    private fun scheduleMainEffects(clip: ClipEntity, studio: StudioParams, immediate: Boolean) {
+        val useComposeColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val sig = fxSignature(studio, includeColor = !useComposeColor, includeTransform = false) + "|${if (useComposeColor) 1f else clip.opacity}"
+        if (sig == lastEffectSignature) return
+
+        val apply = Runnable {
+            lastEffectSignature = sig
+            val effects = buildGlEffects(studio, includeColor = !useComposeColor)
+            if (!useComposeColor && clip.opacity < 0.995f) {
+                effects += AlphaScale(clip.opacity.coerceIn(0.05f, 1f))
+            }
+            if (effects.isNotEmpty() || mainHasActiveEffects) {
+                mainHasActiveEffects = effects.isNotEmpty()
+                runCatching {
+                    player.setVideoEffects(effects)
+                }
+            }
+        }
+        cancelMainPendingFx()
+        if (immediate) {
+            apply.run()
+        } else {
+            mainPendingFxRunnable = apply
+            mainHandler.postDelayed(apply, FX_DEBOUNCE_MS)
+        }
+    }
+
+    private fun scheduleOverlayEffects(slot: ManagedOverlaySlot, studio: StudioParams, immediate: Boolean) {
+        val useComposeColor = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val sig = fxSignature(studio, includeColor = !useComposeColor, includeTransform = false)
+        if (sig == slot.lastEffectSig) return
+
+        val apply = Runnable {
+            slot.lastEffectSig = sig
+            val fxList = buildGlEffects(studio, includeColor = !useComposeColor)
+            if (fxList.isNotEmpty() || slot.hasActiveEffects) {
+                slot.hasActiveEffects = fxList.isNotEmpty()
+                runCatching { slot.player.setVideoEffects(fxList) }
+            }
+        }
+        slot.pendingFxRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (immediate) {
+            slot.pendingFxRunnable = null
+            apply.run()
+        } else {
+            slot.pendingFxRunnable = apply
+            mainHandler.postDelayed(apply, FX_DEBOUNCE_MS)
+        }
+    }
+
+    private fun fxSignature(studio: StudioParams, includeColor: Boolean, includeTransform: Boolean): String {
+        val colorPart = if (includeColor) {
+            val b = (studio.brightness.coerceIn(-1f, 1f) * 20f).roundToInt() / 20f
+            val c = (studio.contrast.coerceIn(0.5f, 1.8f) * 20f).roundToInt() / 20f
+            val s = (studio.saturation.coerceIn(0f, 2f) * 20f).roundToInt() / 20f
+            "$b|$c|$s"
+        } else "cmp"
         val chroma = if (studio.chromaEnabled) {
-            "1|${studio.chromaColorHex}|${(studio.chromaSimilarity * 100).roundToInt()}|${(studio.chromaSmoothness * 100).roundToInt()}|${(studio.chromaSpill * 100).roundToInt()}"
+            "1|${studio.chromaColorHex}|${(studio.chromaSimilarity * 20).roundToInt()}|${(studio.chromaSmoothness * 20).roundToInt()}|${(studio.chromaSpill * 10).roundToInt()}"
         } else "0"
         return if (includeTransform) {
             val sx = studio.scaleX * if (studio.flipH) -1f else 1f
             val sy = studio.scaleY * if (studio.flipV) -1f else 1f
-            "$sx|$sy|${studio.rotation}|$b|$c|$s|$chroma"
+            "$sx|$sy|${studio.rotation}|$colorPart|$chroma"
         } else {
-            "$b|$c|$s|$chroma"
+            "$colorPart|$chroma"
         }
     }
 
-    private fun buildColorAndChromaEffects(studio: StudioParams, isOverlay: Boolean): MutableList<Effect> {
+    private fun buildGlEffects(studio: StudioParams, includeColor: Boolean): MutableList<Effect> {
         val effects = mutableListOf<Effect>()
-        val b = studio.brightness.coerceIn(-1f, 1f)
-        val c = studio.contrast.coerceIn(0.5f, 1.8f)
-        val s = studio.saturation.coerceIn(0f, 2f)
-        if (abs(b) > 0.005f) effects += Brightness(b)
-        if (abs(c - 1f) > 0.005f) effects += Contrast((c - 1f).coerceIn(-1f, 1f))
-        if (abs(s - 1f) > 0.005f) {
-            effects += HslAdjustment.Builder()
-                .adjustSaturation(((s - 1f) * 100f).coerceIn(-100f, 100f))
-                .build()
+        if (includeColor) {
+            val b = studio.brightness.coerceIn(-1f, 1f)
+            val c = studio.contrast.coerceIn(0.5f, 1.8f)
+            val s = studio.saturation.coerceIn(0f, 2f)
+            if (abs(b) > 0.02f) effects += Brightness(b)
+            if (abs(c - 1f) > 0.02f) effects += Contrast((c - 1f).coerceIn(-1f, 1f))
+            if (abs(s - 1f) > 0.02f) {
+                effects += HslAdjustment.Builder()
+                    .adjustSaturation(((s - 1f) * 100f).coerceIn(-100f, 100f))
+                    .build()
+            }
         }
         if (studio.chromaEnabled) {
             effects += DanteChromaKeyEffect(
@@ -480,42 +575,21 @@ class DantePreviewEngine(private val context: Context) {
                 spill = studio.chromaSpill,
             )
         }
-        if (!isOverlay) {
-            val sx = studio.scaleX * if (studio.flipH) -1f else 1f
-            val sy = studio.scaleY * if (studio.flipV) -1f else 1f
-            if (sx != 1f || sy != 1f || studio.rotation != 0f) {
-                effects += ScaleAndRotateTransformation.Builder()
-                    .setScale(sx, sy)
-                    .setRotationDegrees(studio.rotation)
-                    .build()
-            }
-        }
         return effects
     }
 
-    private fun applyEffectsIfChanged(clip: ClipEntity, studio: StudioParams) {
-        val sig = "${fxSignature(studio, includeTransform = true)}|${clip.opacity}"
-        if (sig == lastEffectSignature) return
-        lastEffectSignature = sig
-
-        val effects = buildColorAndChromaEffects(studio, isOverlay = false)
-        if (clip.opacity < 0.995f) {
-            effects += AlphaScale(clip.opacity.coerceIn(0.05f, 1f))
-        }
-        if (effects.isNotEmpty() || mainHasActiveEffects) {
-            mainHasActiveEffects = effects.isNotEmpty()
-            runCatching { player.setVideoEffects(effects) }
-        }
-    }
-
     fun release() {
+        cancelMainPendingFx()
         mainHandler.removeCallbacksAndMessages(null)
         pendingOverlayTextures.clear()
+        mainTextureRef = null
         player.removeListener(listener)
         runCatching { player.release() }
         audioSlots.values.forEach { runCatching { it.player.release() } }
         audioSlots.clear()
         overlaySlots.values.forEach { slot ->
+            slot.pendingFxRunnable?.let { mainHandler.removeCallbacks(it) }
+            slot.pendingFxRunnable = null
             val tv = slot.attachedTextureRef?.get()
             slot.attachedTextureRef = null
             runCatching {
@@ -529,5 +603,6 @@ class DantePreviewEngine(private val context: Context) {
     companion object {
         private const val MAX_AUDIO_SLOTS = 6
         private const val MAX_OVERLAY_SLOTS = 3
+        private const val FX_DEBOUNCE_MS = 220L
     }
 }

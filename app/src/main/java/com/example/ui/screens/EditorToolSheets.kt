@@ -32,21 +32,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ClosedCaption
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Diamond
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -74,28 +81,41 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.media3.common.util.UnstableApi
 import com.example.data.db.ClipEntity
 import com.example.data.model.AspectPreset
+import com.example.data.model.AudioFxPreset
 import com.example.data.model.ExportQuality
 import com.example.data.model.ExportSpeedMode
+import com.example.data.model.ExportVideoCodec
 import com.example.data.model.FilterPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
 import com.example.data.model.StudioParams
+import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
+import com.example.data.model.safeParseColorInt
 import com.example.domain.TimelineEngine
 import com.example.engine.CaptionLanguage
 import com.example.engine.CaptionSegment
 import com.example.engine.CaptionStyle
 import com.example.engine.DanteAutoCaptionEngine
+import com.example.engine.DanteExportEngine
 import com.example.engine.ExportState
+import com.example.engine.TtsLanguage
 import com.example.engine.VoiceOverRecorder
+import com.example.engine.VoiceProfile
 import com.example.ui.EditorTool
 import com.example.ui.EditorUiState
 import com.example.ui.components.DanteLabeledSlider
@@ -121,6 +141,7 @@ fun EditorToolSheet(
     isBusy: Boolean = false,
     onClose: () -> Unit,
     onUpdateSelected: ((ClipEntity, StudioParams) -> Pair<ClipEntity, StudioParams>) -> Unit,
+    onUpdateSelectedLive: ((ClipEntity, StudioParams) -> Pair<ClipEntity, StudioParams>) -> Unit = onUpdateSelected,
     onApplyFilter: (FilterPreset) -> Unit,
     onRemoveBackground: () -> Unit,
     onSetTransition: (clipId: String, TransitionKind, Long) -> Unit,
@@ -140,7 +161,19 @@ fun EditorToolSheet(
     onAddCaptionSegments: (List<CaptionSegment>, CaptionStyle) -> Unit,
     onImportSrt: (Uri, CaptionStyle) -> Unit,
     onExportSrt: () -> String,
-    onStartExport: (resolution: Int, fps: Int, ExportQuality, ExportSpeedMode) -> Unit,
+    onDetectBeats: () -> Unit = {},
+    onAutoAlignToBeats: () -> Unit = {},
+    onRemoveSilence: () -> Unit = {},
+    onConvertLongToShort: (Int) -> Unit = {},
+    onSynthesizeTts: (String, TtsLanguage, Float, Float) -> Unit = { _, _, _, _ -> },
+    onAnalyzeVoiceFile: (Uri, String) -> Unit = { _, _ -> },
+    onAnalyzeVoiceRecording: (File, Long) -> Unit = { _, _ -> },
+    onClearVoiceProfile: () -> Unit = {},
+    onUpdateCaptionText: (String, String) -> Unit = { _, _ -> },
+    onDeleteCaption: (String) -> Unit = {},
+    onStripFillers: () -> Unit = {},
+    onSeekToTime: (Long) -> Unit = {},
+    onStartExport: (resolution: Int, fps: Int, ExportQuality, ExportSpeedMode, ExportVideoCodec) -> Unit,
     onCancelExport: () -> Unit,
     onResetExport: () -> Unit,
 ) {
@@ -224,7 +257,7 @@ fun EditorToolSheet(
                             value = selected.speed,
                             valueRange = 0.25f..4f,
                             onValueChange = { speed ->
-                                onUpdateSelected { clip, s ->
+                                onUpdateSelectedLive { clip, s ->
                                     val newDur = ((clip.durationUs * clip.speed) / speed).toLong().coerceAtLeast(250_000L)
                                     clip.copy(speed = speed, durationUs = newDur) to s
                                 }
@@ -310,28 +343,73 @@ fun EditorToolSheet(
 
                 EditorTool.AUDIO -> {
                     if (selected == null) {
-                        Text("Pilih klip untuk mengatur volume & EQ 5-band.", color = DanteMuted)
+                        Text("Pilih klip untuk mengatur volume, efek vokal & EQ 5-band.", color = DanteMuted)
                     } else {
+                        Text("Efek Suara & Isolasi Vokal (Live DSP)", style = MaterialTheme.typography.titleMedium, color = DanteCyan)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(AudioFxPreset.entries) { fx ->
+                                FilterChip(
+                                    selected = studio.audioFx == fx,
+                                    onClick = { onUpdateSelected { c, s -> c to s.copy(audioFx = fx) } },
+                                    label = { Text(fx.labelId) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = DanteCyan,
+                                        selectedLabelColor = DanteOnCyan,
+                                        containerColor = DanteSurfaceAlt,
+                                        labelColor = DanteText,
+                                    ),
+                                )
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onDetectBeats,
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("detect_beats_button"),
+                            ) {
+                                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Deteksi Beat", color = DanteText, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = onRemoveSilence,
+                                enabled = !isBusy,
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("remove_silence_button"),
+                            ) {
+                                Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Potong Jeda", color = DanteText, maxLines = 1)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onAutoAlignToBeats,
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("align_beats_button"),
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Susun Klip ke Beat (Beat-Sync)", color = DanteText, maxLines = 1)
+                        }
                         DanteLabeledSlider(
                             label = "Volume Klip",
                             valueText = "${(selected.volume * 100).toInt()}%",
                             value = selected.volume,
                             valueRange = 0f..1f,
-                            onValueChange = { v -> onUpdateSelected { c, s -> c.copy(volume = v) to s } },
+                            onValueChange = { v -> onUpdateSelectedLive { c, s -> c.copy(volume = v) to s } },
                         )
                         DanteLabeledSlider(
                             label = "Gain (dB)",
                             valueText = String.format(Locale.US, "%+.1f dB", studio.gainDb),
                             value = studio.gainDb,
                             valueRange = -12f..12f,
-                            onValueChange = { g -> onUpdateSelected { c, s -> c to s.copy(gainDb = g) } },
+                            onValueChange = { g -> onUpdateSelectedLive { c, s -> c to s.copy(gainDb = g) } },
                         )
                         DanteLabeledSlider(
                             label = "Nada / Pitch",
                             valueText = String.format(Locale.US, "%+.1f st", studio.pitchSemitones),
                             value = studio.pitchSemitones,
                             valueRange = -6f..6f,
-                            onValueChange = { p -> onUpdateSelected { c, s -> c to s.copy(pitchSemitones = p) } },
+                            onValueChange = { p -> onUpdateSelectedLive { c, s -> c to s.copy(pitchSemitones = p) } },
                         )
                         DanteLabeledSlider(
                             label = "Fade In Audio",
@@ -339,7 +417,7 @@ fun EditorToolSheet(
                             value = (studio.fadeInUs / 1_000_000f).coerceIn(0f, 2f),
                             valueRange = 0f..2f,
                             onValueChange = { sec ->
-                                onUpdateSelected { c, s -> c to s.copy(fadeInUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
+                                onUpdateSelectedLive { c, s -> c to s.copy(fadeInUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
                             },
                         )
                         DanteLabeledSlider(
@@ -348,7 +426,7 @@ fun EditorToolSheet(
                             value = (studio.fadeOutUs / 1_000_000f).coerceIn(0f, 2f),
                             valueRange = 0f..2f,
                             onValueChange = { sec ->
-                                onUpdateSelected { c, s -> c to s.copy(fadeOutUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
+                                onUpdateSelectedLive { c, s -> c to s.copy(fadeOutUs = (sec * 1_000_000L).toLong().coerceAtLeast(0L)) }
                             },
                         )
                         Text("Equalizer 5-Band Live", style = MaterialTheme.typography.titleMedium, color = DanteCyan)
@@ -361,8 +439,12 @@ fun EditorToolSheet(
                                 value = currentDb,
                                 valueRange = -12f..12f,
                                 onValueChange = { db ->
-                                    val nextBands = studio.eqBandsDb.toMutableList().apply { set(idx, db) }
-                                    onUpdateSelected { c, s -> c to s.copy(eqBandsDb = nextBands) }
+                                    onUpdateSelectedLive { c, s ->
+                                        val nextBands = List(5) { i ->
+                                            if (i == idx) db else s.eqBandsDb.getOrElse(i) { 0f }
+                                        }
+                                        c to s.copy(eqBandsDb = nextBands)
+                                    }
                                 },
                             )
                         }
@@ -393,21 +475,21 @@ fun EditorToolSheet(
                             valueText = String.format(Locale.US, "%+.2f", studio.brightness),
                             value = studio.brightness,
                             valueRange = -0.5f..0.5f,
-                            onValueChange = { b -> onUpdateSelected { c, s -> c to s.copy(brightness = b) } },
+                            onValueChange = { b -> onUpdateSelectedLive { c, s -> c to s.copy(brightness = b) } },
                         )
                         DanteLabeledSlider(
                             label = "Kontras",
                             valueText = String.format(Locale.US, "%.2fx", studio.contrast),
                             value = studio.contrast,
                             valueRange = 0.5f..1.8f,
-                            onValueChange = { ct -> onUpdateSelected { c, s -> c to s.copy(contrast = ct) } },
+                            onValueChange = { ct -> onUpdateSelectedLive { c, s -> c to s.copy(contrast = ct) } },
                         )
                         DanteLabeledSlider(
                             label = "Saturasi",
                             valueText = String.format(Locale.US, "%.2fx", studio.saturation),
                             value = studio.saturation,
                             valueRange = 0f..2f,
-                            onValueChange = { sat -> onUpdateSelected { c, s -> c to s.copy(saturation = sat) } },
+                            onValueChange = { sat -> onUpdateSelectedLive { c, s -> c to s.copy(saturation = sat) } },
                         )
                     }
                 }
@@ -442,7 +524,7 @@ fun EditorToolSheet(
                         Text("Warna Kunci", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(chromaColors) { (hex, label) ->
-                                val swColor = Color(android.graphics.Color.parseColor(hex))
+                                val swColor = Color(safeParseColorInt(hex))
                                 val isSel = studio.chromaColorHex.equals(hex, ignoreCase = true)
                                 FilterChip(
                                     selected = isSel,
@@ -471,21 +553,21 @@ fun EditorToolSheet(
                             valueText = String.format(Locale.US, "%.2f", studio.chromaSimilarity),
                             value = studio.chromaSimilarity,
                             valueRange = 0.05f..0.75f,
-                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSimilarity = v) } },
+                            onValueChange = { v -> onUpdateSelectedLive { c, s -> c to s.copy(chromaSimilarity = v) } },
                         )
                         DanteLabeledSlider(
                             label = "Kehalusan Tepi (Smoothness)",
                             valueText = String.format(Locale.US, "%.2f", studio.chromaSmoothness),
                             value = studio.chromaSmoothness,
                             valueRange = 0.01f..0.45f,
-                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSmoothness = v) } },
+                            onValueChange = { v -> onUpdateSelectedLive { c, s -> c to s.copy(chromaSmoothness = v) } },
                         )
                         DanteLabeledSlider(
                             label = "Hapus Pantulan (Spill)",
                             valueText = "${(studio.chromaSpill * 100).toInt()}%",
                             value = studio.chromaSpill,
                             valueRange = 0f..1f,
-                            onValueChange = { v -> onUpdateSelected { c, s -> c to s.copy(chromaSpill = v) } },
+                            onValueChange = { v -> onUpdateSelectedLive { c, s -> c to s.copy(chromaSpill = v) } },
                         )
                         OutlinedButton(
                             onClick = onAddOverlayMedia,
@@ -580,14 +662,14 @@ fun EditorToolSheet(
                             valueText = "${(selected.opacity * 100).toInt()}%",
                             value = selected.opacity,
                             valueRange = 0.1f..1f,
-                            onValueChange = { op -> onUpdateSelected { c, s -> c.copy(opacity = op) to s } },
+                            onValueChange = { op -> onUpdateSelectedLive { c, s -> c.copy(opacity = op) to s } },
                         )
                         DanteLabeledSlider(
                             label = "Skala",
                             valueText = String.format(Locale.US, "%.2fx", studio.scaleX),
                             value = studio.scaleX,
                             valueRange = 0.5f..2.2f,
-                            onValueChange = { sc -> onUpdateSelected { c, s -> c to s.copy(scaleX = sc, scaleY = sc) } },
+                            onValueChange = { sc -> onUpdateSelectedLive { c, s -> c to s.copy(scaleX = sc, scaleY = sc) } },
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
@@ -644,21 +726,24 @@ fun EditorToolSheet(
                 }
 
                 EditorTool.TEXT -> {
+                    val keyboard = LocalSoftwareKeyboardController.current
+                    val focusManager = LocalFocusManager.current
                     var textInput by remember { mutableStateOf("") }
                     val palette = listOf("#FFFFFF", "#06B6D4", "#F59E0B", "#FF6B6B", "#4ADE80", "#0A0A0D")
                     var selectedColor by remember { mutableStateOf("#FFFFFF") }
                     OutlinedTextField(
                         value = textInput,
-                        onValueChange = { textInput = it },
+                        onValueChange = { if (it.length <= 200) textInput = it },
                         label = { Text("Tulis teks overlay") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("text_overlay_input"),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         palette.forEach { hex ->
-                            val swatchColor = Color(android.graphics.Color.parseColor(hex))
+                            val swatchColor = Color(safeParseColorInt(hex))
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .size(36.dp)
                                     .clip(CircleShape)
                                     .background(swatchColor)
@@ -673,11 +758,13 @@ fun EditorToolSheet(
                     }
                     Button(
                         onClick = {
+                            keyboard?.hide()
+                            focusManager.clearFocus()
                             onAddText(textInput, selectedColor)
                             textInput = ""
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("add_text_button"),
                     ) { Text("Tambah Teks di Playhead", fontWeight = FontWeight.Bold) }
                 }
 
@@ -686,7 +773,7 @@ fun EditorToolSheet(
                     StickerItem.entries.chunked(2).forEach { pair ->
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             pair.forEach { st ->
-                                val chipCol = Color(android.graphics.Color.parseColor(st.colorHex))
+                                val chipCol = Color(safeParseColorInt(st.colorHex))
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
@@ -784,10 +871,60 @@ fun EditorToolSheet(
                             )
                         }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(DanteSurfaceAlt)
+                            .border(1.dp, DanteLine, RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Smartphone, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(18.dp))
+                            Text(
+                                "Auto-Shorts 9:16 (Highlight Otomatis)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = DanteText,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            "Mendeteksi bagian audio paling aktif secara otomatis, memotong ke durasi Shorts, dan mengubah kanvas ke 9:16.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DanteMuted,
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(15, 30, 45).forEach { sec ->
+                                OutlinedButton(
+                                    onClick = { onConvertLongToShort(sec) },
+                                    enabled = !isBusy && state.durationUs > 0L,
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("auto_shorts_${sec}_button"),
+                                ) {
+                                    Text("${sec} dtk", color = DanteCyan, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 EditorTool.VOICEOVER -> {
                     VoiceOverRecorderPane(onRecorded = onVoiceOverFinished)
+                }
+
+                EditorTool.TTS -> {
+                    TtsVoicePane(
+                        isBusy = isBusy,
+                        activeVoiceProfile = state.activeVoiceProfile,
+                        onSynthesizeTts = onSynthesizeTts,
+                        onAnalyzeVoiceFile = onAnalyzeVoiceFile,
+                        onAnalyzeVoiceRecording = onAnalyzeVoiceRecording,
+                        onClearVoiceProfile = onClearVoiceProfile,
+                    )
                 }
 
                 EditorTool.CAPTION -> {
@@ -798,6 +935,11 @@ fun EditorToolSheet(
                         onAddCaptionSegments = onAddCaptionSegments,
                         onImportSrt = onImportSrt,
                         onExportSrt = onExportSrt,
+                        onUpdateCaptionText = onUpdateCaptionText,
+                        onDeleteCaption = onDeleteCaption,
+                        onStripFillers = onStripFillers,
+                        onSeekToTime = onSeekToTime,
+                        onRemoveSilence = onRemoveSilence,
                     )
                 }
 
@@ -823,6 +965,11 @@ private fun CaptionPane(
     onAddCaptionSegments: (List<CaptionSegment>, CaptionStyle) -> Unit,
     onImportSrt: (Uri, CaptionStyle) -> Unit,
     onExportSrt: () -> String,
+    onUpdateCaptionText: (String, String) -> Unit,
+    onDeleteCaption: (String) -> Unit,
+    onStripFillers: () -> Unit,
+    onSeekToTime: (Long) -> Unit,
+    onRemoveSilence: () -> Unit,
 ) {
     val context = LocalContext.current
     val capability = remember(context) { DanteAutoCaptionEngine.checkCapability(context) }
@@ -1007,15 +1154,17 @@ private fun CaptionPane(
         }
     }
 
-    // Live style preview pill
+    // Live style preview pill (uses safeParseColorInt + crisp outline preview!)
     val previewColor = remember(selectedStyle.textColorHex) {
-        runCatching { Color(android.graphics.Color.parseColor(selectedStyle.textColorHex)) }.getOrDefault(Color.White)
+        Color(safeParseColorInt(selectedStyle.textColorHex))
     }
     val previewBg = remember(selectedStyle.bgHex) {
-        selectedStyle.bgHex?.let {
-            runCatching { Color(android.graphics.Color.parseColor(it)) }.getOrNull()
-        } ?: Color.Transparent
+        selectedStyle.bgHex?.let { Color(safeParseColorInt(it, 0x00000000)) } ?: Color.Transparent
     }
+    val previewOutline = remember(selectedStyle.outlineHex) {
+        selectedStyle.outlineHex?.let { Color(safeParseColorInt(it, 0xFF000000.toInt())) }
+    }
+    val previewLabel = if (partialText.isNotBlank()) partialText else "Contoh caption otomatis"
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1025,16 +1174,29 @@ private fun CaptionPane(
             .padding(vertical = 10.dp, horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = if (partialText.isNotBlank()) partialText else "Contoh caption otomatis",
-            color = previewColor,
-            fontWeight = FontWeight.Bold,
-            style = MaterialTheme.typography.bodyMedium,
+        Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
                 .background(previewBg)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
-        )
+        ) {
+            if (previewOutline != null) {
+                Text(
+                    text = previewLabel,
+                    color = previewOutline,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.bodyMedium.merge(
+                        TextStyle(drawStyle = Stroke(width = 6f, join = StrokeJoin.Round))
+                    ),
+                )
+            }
+            Text(
+                text = previewLabel,
+                color = previewColor,
+                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
     }
 
     val targetClip = state.selectedClip ?: TimelineEngine.activeVideoClip(state.tracks, state.clips, state.playheadUs)
@@ -1161,8 +1323,121 @@ private fun CaptionPane(
         }
     }
 
+    // Concat-inspired Transcript Editing & Quick Cleanup section
+    val textTrackIds = remember(state.tracks) {
+        state.tracks.filter { TrackKind.fromName(it.kind) == TrackKind.TEXT }.map { it.id }.toSet()
+    }
+    val captionClips = remember(state.clips, textTrackIds) {
+        state.clips.filter { it.trackId in textTrackIds }.sortedBy { it.startUs }
+    }
+    var editingClipId by remember { mutableStateOf<String?>(null) }
+    var editingText by remember { mutableStateOf("") }
+
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = onStripFillers,
+            enabled = captionClips.isNotEmpty() && !isBusy,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("caption_strip_fillers_button"),
+        ) {
+            Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Hapus Eh/Em", color = DanteText, maxLines = 1)
+        }
+        OutlinedButton(
+            onClick = onRemoveSilence,
+            enabled = targetClip != null && !isBusy,
+            modifier = Modifier.weight(1f).height(48.dp).testTag("caption_trim_silence_button"),
+        ) {
+            Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = DanteCyan, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Potong Jeda", color = DanteText, maxLines = 1)
+        }
+    }
+
+    if (captionClips.isNotEmpty()) {
+        Text(
+            text = "Editor Transkrip (${captionClips.size} baris)",
+            style = MaterialTheme.typography.titleMedium,
+            color = DanteCyan,
+        )
+        captionClips.take(24).forEach { clip ->
+            val ts = remember(clip.studioJson) { TimelineEngine.parseStudio(clip) }
+            val content = ts.textContent ?: clip.name
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(DanteSurfaceAlt)
+                    .border(
+                        width = if (clip.id == state.selectedClipId) 1.dp else 0.dp,
+                        color = if (clip.id == state.selectedClipId) DanteCyan else Color.Transparent,
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    .clickable { onSeekToTime(clip.startUs) }
+                    .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = TimelineEngine.formatTimecode(clip.startUs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteCyan,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = content,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = DanteText,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = {
+                        editingClipId = clip.id
+                        editingText = content
+                    },
+                ) {
+                    Icon(Icons.Rounded.Edit, contentDescription = "Edit baris transkrip", tint = DanteText, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { onDeleteCaption(clip.id) }) {
+                    Icon(Icons.Rounded.Delete, contentDescription = "Hapus baris transkrip", tint = DanteDanger, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+
+    if (editingClipId != null) {
+        AlertDialog(
+            onDismissRequest = { editingClipId = null },
+            containerColor = DanteSurfaceAlt,
+            title = { Text("Edit Baris Transkrip", color = DanteText) },
+            text = {
+                OutlinedTextField(
+                    value = editingText,
+                    onValueChange = { if (it.length <= 200) editingText = it },
+                    label = { Text("Teks subtitle") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        editingClipId?.let { onUpdateCaptionText(it, editingText) }
+                        editingClipId = null
+                    },
+                ) {
+                    Text("Simpan", color = DanteCyan, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingClipId = null }) {
+                    Text("Batal", color = DanteMuted)
+                }
+            },
+        )
+    }
+
     Text(
-        text = "Menggunakan mesin pengenalan suara bawaan Android (0 MB tambahan ukuran APK, tanpa kirim data ke server). Setiap baris caption otomatis masuk ke trek 'Caption' dan dapat diedit atau digeser.",
+        text = "100% lokal tanpa unggah ke server. Anda bisa mengedit baris transkrip, menghapus kata pengisi (eh/em/anu/um), atau memotong jeda hening otomatis.",
         style = MaterialTheme.typography.labelSmall,
         color = DanteMuted,
     )
@@ -1260,7 +1535,7 @@ private fun VoiceOverRecorderPane(onRecorded: (File, Long) -> Unit) {
 private fun ExportPane(
     durationUs: Long,
     exportState: ExportState,
-    onStart: (Int, Int, ExportQuality, ExportSpeedMode) -> Unit,
+    onStart: (Int, Int, ExportQuality, ExportSpeedMode, ExportVideoCodec) -> Unit,
     onCancel: () -> Unit,
     onReset: () -> Unit,
 ) {
@@ -1269,18 +1544,21 @@ private fun ExportPane(
     var fps by remember { mutableIntStateOf(30) }
     var quality by remember { mutableStateOf(ExportQuality.TINGGI) }
     var speedMode by remember { mutableStateOf(ExportSpeedMode.TURBO) }
-    var pendingExportParams by remember { mutableStateOf<Pair<Triple<Int, Int, ExportQuality>, ExportSpeedMode>?>(null) }
+    var codec by remember { mutableStateOf(ExportVideoCodec.H264) }
+    val hevcSupported = remember { DanteExportEngine.isHevcEncoderAvailable() }
+    var pendingExportParams by remember { mutableStateOf<Triple<Triple<Int, Int, ExportQuality>, ExportSpeedMode, ExportVideoCodec>?>(null) }
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) {
         val pending = pendingExportParams
         pendingExportParams = null
         if (pending != null) {
-            onStart(pending.first.first, pending.first.second, pending.first.third, pending.second)
+            onStart(pending.first.first, pending.first.second, pending.first.third, pending.second, pending.third)
         }
     }
-    val estBytes = remember(durationUs, quality) {
-        TimelineEngine.estimateExportBytes(durationUs, quality.bitrateBps)
+    val estBytes = remember(durationUs, quality, codec) {
+        val raw = TimelineEngine.estimateExportBytes(durationUs, quality.bitrateBps)
+        if (codec == ExportVideoCodec.HEVC && hevcSupported) (raw * 0.68).toLong() else raw
     }
 
     when (exportState) {
@@ -1359,11 +1637,16 @@ private fun ExportPane(
             }
             Text(speedMode.subtitle, style = MaterialTheme.typography.labelSmall, color = DanteMuted)
             Text("Resolusi", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(480 to "480p", 720 to "720p", 1080 to "1080p").forEach { (value, label) ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(listOf(480 to "480p", 720 to "720p", 1080 to "1080p", 2160 to "2160p (4K)")) { (value, label) ->
                     FilterChip(
                         selected = resolution == value,
-                        onClick = { resolution = value },
+                        onClick = {
+                            resolution = value
+                            if (value == 2160 && quality.bitrateBps < ExportQuality.ULTRA_4K.bitrateBps) {
+                                quality = ExportQuality.ULTRA_4K
+                            }
+                        },
                         label = { Text(label) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = DanteCyan,
@@ -1373,6 +1656,29 @@ private fun ExportPane(
                         ),
                     )
                 }
+            }
+            Text("Codec Video", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(ExportVideoCodec.entries) { c ->
+                    FilterChip(
+                        selected = codec == c,
+                        onClick = { codec = c },
+                        label = { Text(c.labelId) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = DanteCyan,
+                            selectedLabelColor = DanteOnCyan,
+                            containerColor = DanteSurfaceAlt,
+                            labelColor = DanteText,
+                        ),
+                    )
+                }
+            }
+            if (codec == ExportVideoCodec.HEVC && !hevcSupported) {
+                Text(
+                    "Encoder H.265/HEVC perangkat tidak tersedia; ekspor otomatis beralih ke H.264.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteMuted,
+                )
             }
             Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1416,10 +1722,10 @@ private fun ExportPane(
                     val needsNotifPrompt = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     if (needsNotifPrompt) {
-                        pendingExportParams = Triple(resolution, fps, quality) to speedMode
+                        pendingExportParams = Triple(Triple(resolution, fps, quality), speedMode, codec)
                         notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
-                        onStart(resolution, fps, quality, speedMode)
+                        onStart(resolution, fps, quality, speedMode, codec)
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),

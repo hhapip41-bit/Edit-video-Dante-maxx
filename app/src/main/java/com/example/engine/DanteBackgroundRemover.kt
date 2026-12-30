@@ -39,20 +39,26 @@ object DanteBackgroundRemover {
                     .enableRawSizeMask()
                     .build()
                 val segmenter = Segmentation.getClient(options)
+                var cutout: Bitmap? = null
                 try {
                     val inputImage = InputImage.fromBitmap(bitmap, 0)
                     val mask = awaitMask(segmenter, inputImage)
-                    val cutout = applyFeatheredMask(bitmap, mask)
+                    cutout = applyFeatheredMask(bitmap, mask)
 
                     val mediaDir = File(context.filesDir, "dante_media").apply { mkdirs() }
                     val outFile = File(mediaDir, "cutout_${UUID.randomUUID()}.png")
-                    FileOutputStream(outFile).use { stream ->
-                        cutout.compress(Bitmap.CompressFormat.PNG, 95, stream)
+                    try {
+                        FileOutputStream(outFile).use { stream ->
+                            cutout.compress(Bitmap.CompressFormat.PNG, 95, stream)
+                        }
+                    } catch (e: Exception) {
+                        runCatching { outFile.delete() }
+                        throw e
                     }
-                    if (cutout !== bitmap) cutout.recycle()
-                    bitmap.recycle()
                     outFile
                 } finally {
+                    if (cutout != null && cutout !== bitmap && !cutout.isRecycled) cutout.recycle()
+                    if (!bitmap.isRecycled) bitmap.recycle()
                     runCatching { segmenter.close() }
                 }
             }
@@ -78,6 +84,10 @@ object DanteBackgroundRemover {
         val maskH = mask.height
         val buffer = mask.buffer
         buffer.rewind()
+        val expectedBytes = maskW * maskH * 4
+        if (maskW <= 0 || maskH <= 0 || buffer.remaining() < expectedBytes) {
+            error("Mask segmentasi tidak valid.")
+        }
 
         val maskData = FloatArray(maskW * maskH)
         for (i in maskData.indices) {

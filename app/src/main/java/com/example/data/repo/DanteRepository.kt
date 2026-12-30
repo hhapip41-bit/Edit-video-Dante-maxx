@@ -212,7 +212,7 @@ class DanteRepository(private val context: Context) {
             uri = Uri.fromFile(file).toString(),
             kind = MediaKind.AUDIO.name,
             durationUs = durationUs.coerceAtLeast(500_000L),
-            mimeType = "audio/mp4",
+            mimeType = if (file.extension.equals("wav", ignoreCase = true)) "audio/wav" else "audio/mp4",
         )
         mediaDao.upsertAll(listOf(asset))
         return asset

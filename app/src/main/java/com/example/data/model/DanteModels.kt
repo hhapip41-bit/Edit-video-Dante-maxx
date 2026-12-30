@@ -41,14 +41,35 @@ enum class TransitionKind(val labelId: String) {
     }
 }
 
+enum class AudioFxPreset(val labelId: String) {
+    NORMAL("Normal"),
+    VOICE_ISOLATE("Isolasi Vokal"),
+    PODCAST("Podcast"),
+    TELEPHONE("Telepon"),
+    ROBOT("Robot"),
+    ECHO("Gema");
+
+    companion object {
+        fun fromName(raw: String): AudioFxPreset =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NORMAL
+    }
+}
+
 enum class FilterPreset(val labelId: String, val brightness: Float, val contrast: Float, val saturation: Float) {
     NONE("Asli", 0f, 1f, 1f),
     CINEMATIC("Sinematik", -0.05f, 1.22f, 0.92f),
     WARM("Hangat", 0.04f, 1.08f, 1.2f),
     COOL("Dingin", 0.0f, 1.1f, 0.85f),
     BW("Hitam Putih", 0.0f, 1.28f, 0f),
+    NOIR("Noir", -0.10f, 1.48f, 0f),
     VIVID("Tajam", 0.06f, 1.15f, 1.38f),
-    RETRO("Retro", -0.03f, 0.96f, 0.72f);
+    RETRO("Retro", -0.03f, 0.96f, 0.72f),
+    GOLDEN("Golden Hour", 0.08f, 1.08f, 1.32f),
+    CYBERPUNK("Cyberpunk", -0.02f, 1.34f, 1.52f),
+    VHS_FADE("VHS Fade", 0.07f, 0.84f, 0.68f),
+    TEAL_AMBER("Teal & Amber", -0.04f, 1.26f, 1.18f),
+    PASTEL("Pastel", 0.11f, 0.88f, 0.82f),
+    MOODY("Drama Gelap", -0.14f, 1.36f, 0.78f);
 
     companion object {
         fun fromName(raw: String): FilterPreset =
@@ -81,6 +102,12 @@ enum class ExportQuality(val labelId: String, val bitrateBps: Int) {
     STANDAR("Standar", 8_000_000),
     TINGGI("Tinggi", 14_000_000),
     MAKSIMAL("Maksimal", 24_000_000),
+    ULTRA_4K("Ultra 4K", 40_000_000),
+}
+
+enum class ExportVideoCodec(val labelId: String, val mimeType: String) {
+    H264("H.264 (Kompatibel)", "video/avc"),
+    HEVC("H.265 / HEVC (Hemat)", "video/hevc"),
 }
 
 enum class ExportSpeedMode(val labelId: String, val subtitle: String) {
@@ -119,6 +146,7 @@ data class StudioParams(
     val gainDb: Float = 0f,
     val fadeInUs: Long = 0L,
     val fadeOutUs: Long = 0L,
+    val audioFx: AudioFxPreset = AudioFxPreset.NORMAL,
     val transitionKind: TransitionKind = TransitionKind.NONE,
     val transitionDurationUs: Long = 450_000L,
     val speedPoints: List<Float> = listOf(1f, 1f, 1f, 1f, 1f),
@@ -135,6 +163,7 @@ data class StudioParams(
     val textColorHex: String = "#FFFFFF",
     val textSizeSp: Float = 24f,
     val textBgHex: String? = "#880A0A0D",
+    val textOutlineHex: String? = null,
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("filter", filter.name)
@@ -153,6 +182,7 @@ data class StudioParams(
         put("gainDb", gainDb.toDouble())
         put("fadeInUs", fadeInUs)
         put("fadeOutUs", fadeOutUs)
+        put("audioFx", audioFx.name)
         put("transition", transitionKind.name)
         put("transitionDurationUs", transitionDurationUs)
         put("speedPoints", JSONArray(speedPoints.map { it.toDouble() }))
@@ -169,6 +199,7 @@ data class StudioParams(
         put("textColorHex", textColorHex)
         put("textSizeSp", textSizeSp.toDouble())
         if (textBgHex != null) put("textBgHex", textBgHex)
+        if (textOutlineHex != null) put("textOutlineHex", textOutlineHex)
     }.toString()
 
     companion object {
@@ -205,6 +236,7 @@ data class StudioParams(
                     gainDb = obj.optDouble("gainDb", 0.0).toFloat().coerceIn(-18f, 18f),
                     fadeInUs = obj.optLong("fadeInUs", 0L).coerceAtLeast(0L),
                     fadeOutUs = obj.optLong("fadeOutUs", 0L).coerceAtLeast(0L),
+                    audioFx = AudioFxPreset.fromName(obj.optString("audioFx", "NORMAL")),
                     transitionKind = TransitionKind.fromName(obj.optString("transition", "NONE")),
                     transitionDurationUs = obj.optLong("transitionDurationUs", 450_000L).coerceIn(100_000L, 2_000_000L),
                     speedPoints = speedPts,
@@ -221,6 +253,7 @@ data class StudioParams(
                     textColorHex = obj.optString("textColorHex", "#FFFFFF").ifBlank { "#FFFFFF" },
                     textSizeSp = obj.optDouble("textSizeSp", 24.0).toFloat().coerceIn(12f, 64f),
                     textBgHex = obj.optString("textBgHex").takeIf { it.isNotBlank() },
+                    textOutlineHex = obj.optString("textOutlineHex").takeIf { it.isNotBlank() },
                 )
             }.getOrDefault(StudioParams())
         }
