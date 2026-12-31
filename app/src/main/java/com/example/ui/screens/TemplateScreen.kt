@@ -135,6 +135,7 @@ internal fun TemplateTab(
     onUseTemplate: (TemplatePreset) -> Unit,
     onTrySample: (TemplatePreset) -> Unit,
 ) {
+    var activeSection by remember { mutableIntStateOf(0) } // 0 = Template, 1 = Panduan & Intro 4K
     var selectedCategory by remember { mutableStateOf("Semua") }
     var searchQuery by remember { mutableStateOf("") }
     var previewTarget by remember { mutableStateOf<TemplatePreset?>(null) }
@@ -159,19 +160,48 @@ internal fun TemplateTab(
 
     val showFeatured = selectedCategory == "Semua" && searchQuery.isBlank()
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(DanteBg)) {
-        val cols = when {
-            maxWidth >= 1000.dp -> 4
-            maxWidth >= 700.dp -> 3
-            else -> 2
-        }
-        val rows = remember(filtered, cols) { filtered.chunked(cols) }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+    Column(modifier = Modifier.fillMaxSize().background(DanteBg)) {
+        // Separated segmented switch between Creative Templates and 4K Introduction & Guide Video
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(DanteSurface)
+                .border(1.dp, DanteLine, RoundedCornerShape(10.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            TemplateSectionPill(
+                label = "Template (${TemplateCatalog.templates.size})",
+                selected = activeSection == 0,
+                onClick = { activeSection = 0 },
+                modifier = Modifier.weight(1f).testTag("template_tab_presets"),
+            )
+            TemplateSectionPill(
+                label = "Panduan & Intro 4K",
+                selected = activeSection == 1,
+                onClick = { activeSection = 1 },
+                modifier = Modifier.weight(1f).testTag("template_tab_guide"),
+            )
+        }
+
+        if (activeSection == 1) {
+            TutorialGuideSection(modifier = Modifier.fillMaxSize())
+        } else {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize().background(DanteBg)) {
+                val cols = when {
+                    maxWidth >= 1000.dp -> 4
+                    maxWidth >= 700.dp -> 3
+                    else -> 2
+                }
+                val rows = remember(filtered, cols) { filtered.chunked(cols) }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -334,6 +364,8 @@ internal fun TemplateTab(
             }
 
             item { Spacer(modifier = Modifier.height(12.dp)) }
+                }
+            }
         }
     }
 
@@ -349,6 +381,33 @@ internal fun TemplateTab(
                 previewTarget = null
                 onTrySample(tpl)
             },
+        )
+    }
+}
+
+@Composable
+private fun TemplateSectionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) DanteCyan else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) DanteOnCyan else DanteMuted,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

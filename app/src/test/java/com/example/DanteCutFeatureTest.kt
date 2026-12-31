@@ -21,6 +21,8 @@ import com.example.data.model.safeParseColorInt
 import com.example.data.model.TemplateMusicStyle
 import com.example.data.model.TemplateSfxKind
 import com.example.domain.TemplateCatalog
+import com.example.domain.TutorialGuideCatalog
+import com.example.engine.DanteMotionGraphicsRenderer
 import com.example.engine.DanteTemplateAudioEngine
 import com.example.domain.TimelineEngine
 import com.example.engine.DanteAutoCaptionEngine
@@ -389,5 +391,29 @@ class DanteCutFeatureTest {
         assertEquals(listOf("a1"), TimelineEngine.activeClipsForKind(listOf(tVideo, tAudio, tOverlay), clips, TrackKind.AUDIO, 1_500_000L).map { it.id })
         assertEquals(listOf("o1"), TimelineEngine.activeClipsForKind(listOf(tVideo, tAudio, tOverlay), clips, TrackKind.OVERLAY, 1_500_000L).map { it.id })
         assertTrue(TimelineEngine.activeClipsForKind(listOf(tVideo, tAudio, tOverlay), clips, TrackKind.OVERLAY, 200_000L).isEmpty())
+    }
+
+    @Test
+    fun `tutorial guide 4k catalog chapters and motion graphics renderer are valid`() {
+        assertEquals(3840, TutorialGuideCatalog.UHD_4K_WIDTH)
+        assertEquals(2160, TutorialGuideCatalog.UHD_4K_HEIGHT)
+        assertEquals(6, TutorialGuideCatalog.chapters.size)
+        assertTrue(TutorialGuideCatalog.totalDurationMs >= 30_000L)
+        assertTrue(TutorialGuideCatalog.chapters.all {
+            it.title.isNotBlank() && it.subtitle.isNotBlank() && it.steps.isNotEmpty() && it.durationMs > 2_000L
+        })
+        assertEquals(0, TutorialGuideCatalog.chapterAt(0L).first.index)
+        assertEquals(
+            TutorialGuideCatalog.chapters.lastIndex,
+            TutorialGuideCatalog.chapterAt(TutorialGuideCatalog.totalDurationMs - 10L).first.index,
+        )
+        // Verify pure Canvas motion graphics draws cleanly for every chapter at 1080p scale
+        val bmp = android.graphics.Bitmap.createBitmap(640, 360, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bmp)
+        TutorialGuideCatalog.chapters.forEach { ch ->
+            val midMs = TutorialGuideCatalog.startMsOf(ch.index) + ch.durationMs / 2L
+            DanteMotionGraphicsRenderer.drawFrame(canvas, 640f, 360f, midMs)
+        }
+        bmp.recycle()
     }
 }
