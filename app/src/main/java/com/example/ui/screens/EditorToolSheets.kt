@@ -59,6 +59,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -127,6 +128,7 @@ import com.example.ui.theme.DanteOnCyan
 import com.example.ui.theme.DanteSnapGreen
 import com.example.ui.theme.DanteSurface
 import com.example.ui.theme.DanteSurfaceAlt
+import com.example.ui.theme.DanteWarning
 import com.example.ui.theme.DanteText
 import kotlinx.coroutines.delay
 import java.io.File
@@ -185,29 +187,32 @@ fun EditorToolSheet(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(DanteSurface)
-            .border(1.dp, DanteLine, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)),
+            .background(DanteSurface),
     ) {
-        // Header with 48.dp close button
+        // Crisp flat NLE Inspector Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .height(48.dp)
+                .background(DanteSurfaceAlt)
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onClose) {
-                Icon(Icons.Rounded.Close, contentDescription = "Tutup panel alat", tint = DanteText)
+                Icon(Icons.Rounded.Close, contentDescription = "Tutup panel alat", tint = DanteText, modifier = Modifier.size(18.dp))
             }
             Text(
-                text = tool.label,
-                style = MaterialTheme.typography.titleMedium,
+                text = tool.label.uppercase(Locale.getDefault()),
+                style = MaterialTheme.typography.labelLarge,
                 color = DanteText,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onClose) {
                 Text("Selesai", color = DanteCyan, fontWeight = FontWeight.Bold)
             }
         }
+        HorizontalDivider(thickness = 1.dp, color = DanteLine)
 
         Column(
             modifier = Modifier
@@ -1602,6 +1607,13 @@ private fun ExportPane(
                     color = DanteMuted,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+                if (exportState.note.isNotBlank()) {
+                    Text(
+                        text = exportState.note,
+                        color = DanteWarning,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Button(onClick = onReset, modifier = Modifier.fillMaxWidth().height(48.dp)) {
                     Text("Ekspor Lagi")
                 }

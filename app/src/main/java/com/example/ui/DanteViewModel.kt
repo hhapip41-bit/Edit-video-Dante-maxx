@@ -233,6 +233,24 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createSampleProjectFromTemplate(template: TemplatePreset) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val project = repo.createSampleProjectFromTemplate(
+                    template = template,
+                    fps = settings.value.defaultFps,
+                )
+                openProjectInternal(project.id, null)
+                showToast("Contoh \"${template.name}\" siap diputar & diedit.")
+            } catch (_: Exception) {
+                showToast("Gagal membuat contoh proyek template.")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
     fun createProjectFromMediaAsset(asset: MediaAssetEntity) {
         viewModelScope.launch {
             _isBusy.value = true

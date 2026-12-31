@@ -34,7 +34,6 @@ import androidx.media3.effect.AlphaScale
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Brightness
 import androidx.media3.effect.Contrast
-import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.HslAdjustment
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.OverlaySettings
@@ -91,6 +90,7 @@ sealed class ExportState {
         val galleryUri: String?,
         val elapsedSec: Float = 0f,
         val usedTransmux: Boolean = false,
+        val note: String = "",
     ) : ExportState()
     data class Cancelled(val jobId: String) : ExportState()
     data class Failed(val jobId: String, val error: String) : ExportState()
@@ -168,40 +168,77 @@ object DanteExportEngine {
             statusText = "Menyiapkan komposisi (${spec.speedMode.labelId})…",
         )
 
+        launchAttempt(appContext, spec, attempt = 0, targetWidth = spec.width, targetHeight = spec.height)
+    }
+
+    private fun launchAttempt(
+        appContext: Context,
+        spec: ExportRequestSpec,
+        attempt: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+    ) {
         mainHandler.post {
             try {
                 exportGeneration++
                 recycleOverlayBitmaps()
-                val built = buildComposition(appContext, spec)
-                val encoderSettings = buildVideoEncoderSettings(spec)
-                val encoderFactory = DefaultEncoderFactory.Builder(appContext)
-                    .setRequestedVideoEncoderSettings(encoderSettings)
-                    .setCodecPriority(0)
-                    .setEnableFallback(true)
-                    .build()
+                if (spec.outputFile.exists()) spec.outputFile.delete()
 
-                val selectedMime = if (spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()) {
+                val isCompat = attempt >= 1
+                val isStepDown = attempt >= 2
+                val selectedMime = if (!isCompat && spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()) {
                     MimeTypes.VIDEO_H265
                 } else {
                     MimeTypes.VIDEO_H264
                 }
+                val isHevc = selectedMime.equals(MimeTypes.VIDEO_H265, ignoreCase = true)
+                val effectiveFps = if (isStepDown) spec.fps.coerceAtMost(30) else spec.fps.coerceIn(24, 60)
+                val effectiveBitrate = effectiveBitrateBps(
+                    width = targetWidth,
+                    height = targetHeight,
+                    fps = effectiveFps,
+                    requestedBitrateBps = spec.videoBitrateBps,
+                    isHevc = isHevc,
+                )
+                val effectiveSpec = spec.copy(
+                    width = targetWidth,
+                    height = targetHeight,
+                    fps = effectiveFps,
+                    codec = if (isHevc) ExportVideoCodec.HEVC else ExportVideoCodec.H264,
+                    speedMode = if (isCompat) ExportSpeedMode.SEIMBANG else spec.speedMode,
+                    videoBitrateBps = effectiveBitrate,
+                )
+
+                val built = buildComposition(
+                    context = appContext,
+                    spec = effectiveSpec,
+                    allowTransmux = !isCompat,
+                    compatFallback = isCompat,
+                )
+                // Always provide explicit VideoEncoderSettings (including bitrate) on every attempt
+                // so MediaCodec never drops to a blurry 1-2 Mbps default bitrate.
+                val encoderFactory = DefaultEncoderFactory.Builder(appContext)
+                    .setRequestedVideoEncoderSettings(buildVideoEncoderSettings(effectiveSpec))
+                    .setEnableFallback(true)
+                    .build()
+
+                val completionNote = if (isStepDown) {
+                    val shortSide = minOf(targetWidth, targetHeight)
+                    "Perangkat membatasi resolusi encoder; hasil disimpan di ${shortSide}p."
+                } else {
+                    ""
+                }
+
                 val transformerBuilder = Transformer.Builder(appContext)
                     .setVideoMimeType(selectedMime)
                     .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     .setEncoderFactory(encoderFactory)
-                    .experimentalSetTrimOptimizationEnabled(true)
-                    .experimentalSetMaxFramesInEncoder(
-                        when (spec.speedMode) {
-                            ExportSpeedMode.TURBO -> 4
-                            ExportSpeedMode.SEIMBANG -> 2
-                            ExportSpeedMode.TERBAIK -> 2
-                        }
-                    )
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             stopPolling()
                             activeTransformer = null
                             activeOutputFile = null
+                            activeJobId = null
                             recycleOverlayBitmaps()
                             val elapsedSec = ((SystemClock.elapsedRealtime() - exportStartElapsedMs) / 1000f).coerceAtLeast(0.1f)
                             _state.value = ExportState.Running(spec.jobId, 0.99f, "Menyimpan ke galeri…")
@@ -217,6 +254,7 @@ object DanteExportEngine {
                                         galleryUri = galleryUri,
                                         elapsedSec = elapsedSec,
                                         usedTransmux = built.canTransmux,
+                                        note = completionNote,
                                     )
                                 }
                             }
@@ -229,12 +267,45 @@ object DanteExportEngine {
                         ) {
                             stopPolling()
                             activeTransformer = null
-                            activeOutputFile = null
-                            recycleOverlayBitmaps()
                             runCatching { if (spec.outputFile.exists()) spec.outputFile.delete() }
+                            val isFatalIo = exportException.errorCode == ExportException.ERROR_CODE_IO_FILE_NOT_FOUND ||
+                                exportException.errorCode == ExportException.ERROR_CODE_IO_NO_PERMISSION
+                            val canRetry = activeJobId == spec.jobId && !isFatalIo && attempt < 2
+                            if (canRetry) {
+                                val nextAttempt = attempt + 1
+                                val (retryW, retryH) = if (nextAttempt == 1) {
+                                    // Keep full user resolution first when switching to H.264 compatibility mode.
+                                    spec.width to spec.height
+                                } else {
+                                    clampFallbackResolution(targetWidth, targetHeight)
+                                }
+                                val retryHint = if (nextAttempt == 1) {
+                                    "Mencoba mode kompatibilitas H.264 (resolusi tetap)…"
+                                } else {
+                                    "Menurunkan resolusi ke ${minOf(retryW, retryH)}p agar kompatibel…"
+                                }
+                                _state.value = ExportState.Running(
+                                    jobId = spec.jobId,
+                                    progress = 0.02f,
+                                    statusText = retryHint,
+                                    speedHint = if (nextAttempt == 1) "Fallback H.264" else "Fallback resolusi",
+                                )
+                                recycleOverlayBitmaps()
+                                launchAttempt(
+                                    appContext = appContext,
+                                    spec = spec,
+                                    attempt = nextAttempt,
+                                    targetWidth = retryW,
+                                    targetHeight = retryH,
+                                )
+                                return
+                            }
+                            activeOutputFile = null
+                            activeJobId = null
+                            recycleOverlayBitmaps()
                             _state.value = ExportState.Failed(
                                 jobId = spec.jobId,
-                                error = exportException.message ?: "Ekspor gagal dijalankan.",
+                                error = formatExportError(exportException),
                             )
                         }
                     })
@@ -247,24 +318,112 @@ object DanteExportEngine {
                     transformer = transformer,
                     jobId = spec.jobId,
                     totalDurationUs = built.totalDurationUs,
-                    modeLabel = if (built.canTransmux) "Transmux Kilat" else spec.speedMode.labelId,
+                    modeLabel = when {
+                        isStepDown -> "Kompatibel ${minOf(targetWidth, targetHeight)}p"
+                        isCompat -> "Kompatibel H.264"
+                        built.canTransmux -> "Transmux Kilat"
+                        else -> effectiveSpec.speedMode.labelId
+                    },
                 )
             } catch (e: Exception) {
                 stopPolling()
                 activeTransformer = null
-                activeOutputFile = null
-                recycleOverlayBitmaps()
                 runCatching { if (spec.outputFile.exists()) spec.outputFile.delete() }
+                val canRetry = activeJobId == spec.jobId &&
+                    e !is IllegalStateException &&
+                    attempt < 2
+                if (canRetry) {
+                    val nextAttempt = attempt + 1
+                    val (retryW, retryH) = if (nextAttempt == 1) {
+                        spec.width to spec.height
+                    } else {
+                        clampFallbackResolution(targetWidth, targetHeight)
+                    }
+                    _state.value = ExportState.Running(
+                        jobId = spec.jobId,
+                        progress = 0.02f,
+                        statusText = if (nextAttempt == 1) {
+                            "Mencoba mode kompatibilitas H.264 (resolusi tetap)…"
+                        } else {
+                            "Menurunkan resolusi ke ${minOf(retryW, retryH)}p agar kompatibel…"
+                        },
+                        speedHint = if (nextAttempt == 1) "Fallback H.264" else "Fallback resolusi",
+                    )
+                    recycleOverlayBitmaps()
+                    launchAttempt(
+                        appContext = appContext,
+                        spec = spec,
+                        attempt = nextAttempt,
+                        targetWidth = retryW,
+                        targetHeight = retryH,
+                    )
+                    return@post
+                }
+                activeOutputFile = null
+                activeJobId = null
+                recycleOverlayBitmaps()
                 _state.value = ExportState.Failed(
                     jobId = spec.jobId,
-                    error = e.message ?: "Tidak dapat memulai ekspor video.",
+                    error = e.cause?.message ?: e.message ?: "Tidak dapat memulai ekspor video.",
                 )
             }
         }
     }
 
+    private fun effectiveBitrateBps(
+        width: Int,
+        height: Int,
+        fps: Int,
+        requestedBitrateBps: Int,
+        isHevc: Boolean,
+    ): Int {
+        val shortSide = minOf(width.coerceAtLeast(360), height.coerceAtLeast(360))
+        val isHighFps = fps >= 50
+        val h264Floor = when {
+            shortSide >= 1800 -> if (isHighFps) 36_000_000 else 26_000_000
+            shortSide >= 1000 -> if (isHighFps) 15_000_000 else 10_000_000
+            shortSide >= 700 -> if (isHighFps) 8_500_000 else 6_500_000
+            else -> 4_000_000
+        }
+        val floor = if (isHevc) (h264Floor * 0.78f).toInt() else h264Floor
+        return maxOf(requestedBitrateBps, floor).coerceIn(2_500_000, 60_000_000)
+    }
+
+    private fun clampFallbackResolution(w: Int, h: Int): Pair<Int, Int> {
+        val shortSide = minOf(w, h)
+        if (shortSide <= 720) return ((w / 2) * 2).coerceAtLeast(360) to ((h / 2) * 2).coerceAtLeast(360)
+        val targetShort = if (shortSide > 1080) 1080 else 720
+        val ratio = w.toFloat() / h.coerceAtLeast(1).toFloat()
+        return if (w >= h) {
+            val nh = targetShort
+            val nw = ((nh * ratio).toInt() / 2) * 2
+            nw.coerceAtLeast(360) to nh
+        } else {
+            val nw = targetShort
+            val nh = ((nw / ratio).toInt() / 2) * 2
+            nw to nh.coerceAtLeast(360)
+        }
+    }
+
+    private fun formatExportError(e: ExportException): String {
+        val detail = e.cause?.message?.takeIf { it.isNotBlank() } ?: e.message?.takeIf { it.isNotBlank() }
+        val codeLabel = when (e.errorCode) {
+            ExportException.ERROR_CODE_IO_FILE_NOT_FOUND,
+            ExportException.ERROR_CODE_IO_UNSPECIFIED,
+            ExportException.ERROR_CODE_IO_NO_PERMISSION -> "File media tidak dapat dibaca. Pilih ulang klip dari galeri/file."
+            ExportException.ERROR_CODE_DECODING_FAILED,
+            ExportException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "Format video sumber tidak didukung decoder perangkat."
+            ExportException.ERROR_CODE_ENCODING_FAILED,
+            ExportException.ERROR_CODE_ENCODING_FORMAT_UNSUPPORTED -> "Encoder perangkat menolak resolusi/codec ini. Coba 720p atau H.264."
+            ExportException.ERROR_CODE_MUXING_FAILED -> "Gagal menyusun file MP4 akhir."
+            else -> "Ekspor gagal dijalankan."
+        }
+        return if (detail != null) "$codeLabel (${e.errorCodeName}: $detail)" else "$codeLabel (${e.errorCodeName})"
+    }
+
     fun cancelExport() {
         val jobId = activeJobId ?: return
+        activeJobId = null
         mainHandler.post {
             val gen = exportGeneration
             stopPolling()
@@ -287,33 +446,18 @@ object DanteExportEngine {
     }
 
     private fun buildVideoEncoderSettings(spec: ExportRequestSpec): VideoEncoderSettings {
-        val targetFps = spec.fps.coerceIn(24, 60)
-        val builder = VideoEncoderSettings.Builder()
-            .setBitrate(spec.videoBitrateBps)
-            .setBitrateMode(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-
-        val isModernEncoder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        when (spec.speedMode) {
-            ExportSpeedMode.TURBO -> {
-                builder
-                    .setiFrameIntervalSeconds(3.0f)
-                    .setEncoderPerformanceParameters(if (isModernEncoder) max(targetFps, 120) else targetFps, 0)
-            }
-            ExportSpeedMode.SEIMBANG -> {
-                builder
-                    .setiFrameIntervalSeconds(2.0f)
-                    .setEncoderPerformanceParameters(targetFps, 0)
-            }
-            ExportSpeedMode.TERBAIK -> {
-                builder
-                    .setiFrameIntervalSeconds(1.0f)
-                    .setEncoderPerformanceParameters(targetFps, 1)
-                if (isModernEncoder) {
-                    builder.experimentalSetEnableHighQualityTargeting(true)
+        val isHevc = spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()
+        val bitrate = effectiveBitrateBps(spec.width, spec.height, spec.fps, spec.videoBitrateBps, isHevc)
+        return VideoEncoderSettings.Builder()
+            .setBitrate(bitrate)
+            .setiFrameIntervalSeconds(
+                when (spec.speedMode) {
+                    ExportSpeedMode.TURBO -> 1.5f
+                    ExportSpeedMode.SEIMBANG -> 1.0f
+                    ExportSpeedMode.TERBAIK -> 1.0f
                 }
-            }
-        }
-        return builder.build()
+            )
+            .build()
     }
 
     private fun startPolling(
@@ -369,9 +513,18 @@ object DanteExportEngine {
         overlayBitmaps.clear()
     }
 
-    private fun buildComposition(context: Context, spec: ExportRequestSpec): BuiltCompositionResult {
+    private fun buildComposition(
+        context: Context,
+        spec: ExportRequestSpec,
+        allowTransmux: Boolean = true,
+        compatFallback: Boolean = false,
+    ): BuiltCompositionResult {
         val sequences = mutableListOf<EditedMediaItemSequence>()
         val overlayTrackMeta = mutableMapOf<Int, BuiltOverlayTrack>()
+        val sourceInfoCache = mutableMapOf<String, SourceMediaInfo?>()
+        val getSourceInfo: (String) -> SourceMediaInfo? = { uri ->
+            sourceInfoCache.getOrPut(uri) { inspectSourceMedia(context, uri) }
+        }
         val visibleTracks = spec.tracks.filter { !it.hidden }.sortedBy { it.sortIndex }
 
         // 1. Primary video track sequence (inputId = 0)
@@ -386,6 +539,8 @@ object DanteExportEngine {
         var maxVideoEndUs: Long? = null
         var anyVideoEffectsApplied = false
         var anyAudioEffectsApplied = false
+        var anySequenceNeedsForceAudio = false
+        var anySequenceHasAudioAndMultipleItems = false
         var primaryClipCount = 0
 
         if (primaryVideoTrack != null) {
@@ -395,6 +550,7 @@ object DanteExportEngine {
                 audioOnly = false,
                 isOverlayTrack = false,
                 maxDurationUs = null,
+                getSourceInfo = getSourceInfo,
             )
             if (built != null) {
                 sequences += built.sequence
@@ -402,6 +558,10 @@ object DanteExportEngine {
                 anyVideoEffectsApplied = built.hasVideoEffects
                 anyAudioEffectsApplied = built.hasAudioEffects
                 primaryClipCount = built.clipCount
+                if (built.needsForceAudioTrack) anySequenceNeedsForceAudio = true
+                if (built.hasAnyAudioItem && (built.clipCount > 1 || built.hasLeadingGap)) {
+                    anySequenceHasAudioAndMultipleItems = true
+                }
             }
         }
 
@@ -418,6 +578,7 @@ object DanteExportEngine {
                 audioOnly = false,
                 isOverlayTrack = true,
                 maxDurationUs = maxVideoEndUs,
+                getSourceInfo = getSourceInfo,
             )
             if (built != null) {
                 val inputId = sequences.size
@@ -425,6 +586,10 @@ object DanteExportEngine {
                 overlayTrackMeta[inputId] = BuiltOverlayTrack(inputId, built.usedClips)
                 anyVideoEffectsApplied = true
                 if (built.hasAudioEffects) anyAudioEffectsApplied = true
+                if (built.needsForceAudioTrack) anySequenceNeedsForceAudio = true
+                if (built.hasAnyAudioItem && (built.clipCount > 1 || built.hasLeadingGap)) {
+                    anySequenceHasAudioAndMultipleItems = true
+                }
             }
         }
 
@@ -438,10 +603,15 @@ object DanteExportEngine {
                     audioOnly = true,
                     isOverlayTrack = false,
                     maxDurationUs = audioClampUs,
+                    getSourceInfo = getSourceInfo,
                 )
                 if (built != null) {
                     sequences += built.sequence
                     anyAudioEffectsApplied = true
+                    if (built.needsForceAudioTrack) anySequenceNeedsForceAudio = true
+                    if (built.hasAnyAudioItem && (built.clipCount > 1 || built.hasLeadingGap)) {
+                        anySequenceHasAudioAndMultipleItems = true
+                    }
                 }
             }
         }
@@ -452,48 +622,69 @@ object DanteExportEngine {
 
         val overlayEffect = buildOverlayEffect(spec)
         val hasTextOrStickerOverlays = overlayEffect != null
-        val targetFps = spec.fps.coerceIn(24, 60)
 
-        // Smart Transmux detection: instant stream copy when a single video clip has no effects, overlays, or resize needed
-        val soleVideoAsset = if (primaryVideoTrack != null && primaryClipCount == 1 && sequences.size == 1 && !hasTextOrStickerOverlays) {
-            val c = spec.clips.firstOrNull { it.trackId == primaryVideoTrack.id && it.mediaAssetId != null }
-            c?.mediaAssetId?.let { spec.mediaById[it] }
+        // Smart Transmux detection: only for SDR 8-bit, unclipped, unrotated, matching codec & AAC audio, and no effects/overlays
+        val soleClip = if (primaryVideoTrack != null && primaryClipCount == 1 && sequences.size == 1 && !hasTextOrStickerOverlays) {
+            spec.clips.firstOrNull { it.trackId == primaryVideoTrack.id && it.mediaAssetId != null }
         } else {
             null
         }
+        val soleVideoAsset = soleClip?.mediaAssetId?.let { spec.mediaById[it] }
         val selectedMime = if (spec.codec == ExportVideoCodec.HEVC && isHevcEncoderAvailable()) {
             MimeTypes.VIDEO_H265
         } else {
             MimeTypes.VIDEO_H264
         }
-        val sourceMatchesCanvas = soleVideoAsset != null &&
+        val soleClipUnclipped = soleClip != null && soleClip.inUs <= 10_000L &&
+            (soleVideoAsset == null || soleVideoAsset.durationUs <= 0L || soleClip.durationUs + 100_000L >= soleVideoAsset.durationUs)
+        val sourceInfo = soleVideoAsset?.let { getSourceInfo(it.uri) }
+        val sourceW = if (sourceInfo != null && sourceInfo.width > 0) sourceInfo.width else (soleVideoAsset?.width ?: 0)
+        val sourceH = if (sourceInfo != null && sourceInfo.height > 0) sourceInfo.height else (soleVideoAsset?.height ?: 0)
+        val sourceMatchesCanvas = allowTransmux &&
+            soleVideoAsset != null &&
+            soleClipUnclipped &&
             MediaKind.fromName(soleVideoAsset.kind) == MediaKind.VIDEO &&
-            abs(soleVideoAsset.width - spec.width) <= 16 &&
-            abs(soleVideoAsset.height - spec.height) <= 16 &&
-            sourceVideoCodecMatches(context, soleVideoAsset.uri, selectedMime)
+            sourceInfo != null &&
+            !sourceInfo.isHdr &&
+            sourceInfo.rotationDegrees == 0 &&
+            sourceInfo.videoMime.equals(selectedMime, ignoreCase = true) &&
+            sourceW > 0 && sourceH > 0 &&
+            abs(sourceW - spec.width) <= 16 &&
+            abs(sourceH - spec.height) <= 16
         val canTransmuxVideo = sourceMatchesCanvas && !anyVideoEffectsApplied && spec.speedMode == ExportSpeedMode.TURBO
-        val canTransmuxAudio = canTransmuxVideo && !anyAudioEffectsApplied
+        val canTransmuxAudio = canTransmuxVideo && !anyAudioEffectsApplied &&
+            (sourceInfo?.audioMime == null || sourceInfo.audioMime.equals(MimeTypes.AUDIO_AAC, ignoreCase = true))
 
         val compositionEffects = mutableListOf<Effect>()
         if (!canTransmuxVideo) {
+            val safeW = ((spec.width.coerceAtLeast(360)) / 2) * 2
+            val safeH = ((spec.height.coerceAtLeast(360)) / 2) * 2
             compositionEffects += Presentation.createForWidthAndHeight(
-                spec.width.coerceAtLeast(360),
-                spec.height.coerceAtLeast(360),
+                safeW,
+                safeH,
                 Presentation.LAYOUT_SCALE_TO_FIT,
             )
-            // Only attach FrameDropEffect when explicitly capping FPS (avoids extra work in Turbo when source already fits)
-            if (spec.speedMode != ExportSpeedMode.TURBO || targetFps <= 30) {
-                compositionEffects += FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat())
-            }
+            // Omit FrameDropEffect so VFR phone recordings do not suffer dropped/choppy frames.
             if (overlayEffect != null) compositionEffects += overlayEffect
         }
 
+        val shouldForceAudioTrack = !canTransmuxVideo && !canTransmuxAudio &&
+            (anySequenceNeedsForceAudio || (compatFallback && anySequenceHasAudioAndMultipleItems))
         val builder = Composition.Builder(sequences)
             .setTransmuxVideo(canTransmuxVideo)
             .setTransmuxAudio(canTransmuxAudio)
+            .experimentalSetForceAudioTrack(shouldForceAudioTrack)
 
         if (!canTransmuxVideo) {
             builder.setEffects(Effects(emptyList(), compositionEffects))
+            // Tone-map 10-bit HDR (HLG/HDR10) clips cleanly to SDR to avoid washed-out or corrupted colors.
+            builder.setHdrMode(
+                if (compatFallback) {
+                    Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC
+                } else {
+                    Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+                }
+            )
         }
 
         if (overlayTrackMeta.isNotEmpty()) {
@@ -540,8 +731,10 @@ object DanteExportEngine {
                 val scale = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "scale", localUs, studio.scaleX)
                 val rot = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "rotation", localUs, studio.rotation)
                 val alpha = TimelineEngine.evaluateKeyframeProperty(keyframes, clip.id, "opacity", localUs, clip.opacity)
-                val sx = (scale * if (studio.flipH) -1f else 1f).coerceIn(-4f, 4f)
-                val sy = (scale * (studio.scaleY / studio.scaleX.coerceAtLeast(0.1f)) * if (studio.flipV) -1f else 1f).coerceIn(-4f, 4f)
+                val magX = scale.coerceIn(0.05f, 4f)
+                val magY = (scale * (studio.scaleY / studio.scaleX.coerceAtLeast(0.1f))).coerceIn(0.05f, 4f)
+                val sx = magX * if (studio.flipH) -1f else 1f
+                val sy = magY * if (studio.flipV) -1f else 1f
 
                 return OverlaySettings.Builder()
                     .setBackgroundFrameAnchor(posX.coerceIn(0f, 1f) * 2f - 1f, 1f - posY.coerceIn(0f, 1f) * 2f)
@@ -560,6 +753,9 @@ object DanteExportEngine {
         val usedClips: List<ClipEntity>,
         val hasVideoEffects: Boolean,
         val hasAudioEffects: Boolean,
+        val hasAnyAudioItem: Boolean,
+        val hasLeadingGap: Boolean,
+        val needsForceAudioTrack: Boolean,
     )
 
     private fun buildSequenceForTrack(
@@ -568,6 +764,7 @@ object DanteExportEngine {
         audioOnly: Boolean,
         isOverlayTrack: Boolean,
         maxDurationUs: Long?,
+        getSourceInfo: (String) -> SourceMediaInfo?,
     ): BuiltSequence? {
         val trackClips = spec.clips
             .filter { it.trackId == track.id && it.mediaAssetId != null }
@@ -579,6 +776,9 @@ object DanteExportEngine {
         val usedClips = mutableListOf<ClipEntity>()
         var hasVideoEffects = false
         var hasAudioEffects = false
+        var hasAnyAudioItem = false
+        var hasItemWithoutAudio = false
+        var hasLeadingGap = false
         var prevOutTransitionKind = TransitionKind.NONE
         var prevOutTransitionDurationUs = 450_000L
 
@@ -607,24 +807,41 @@ object DanteExportEngine {
             val effectiveInUs = clip.inUs + (overlapUs * avgSpeed).roundToLong()
 
             if (startUs > cursorUs) {
+                if (usedClips.isEmpty()) hasLeadingGap = true
+                hasItemWithoutAudio = true
                 builder.addGap(startUs - cursorUs)
             }
 
             val mediaKind = MediaKind.fromName(asset.kind)
-            val calculatedEndSourceUs = effectiveInUs + (effectiveDurationUs * avgSpeed).roundToLong()
-            val finalEndSourceUs = if (clip.outUs > effectiveInUs) {
+            val assetMaxUs = asset.durationUs.takeIf { it > 0L }
+            val safeEffectiveInUs = if (assetMaxUs != null && mediaKind != MediaKind.IMAGE) {
+                effectiveInUs.coerceIn(0L, (assetMaxUs - 50_000L).coerceAtLeast(0L))
+            } else {
+                effectiveInUs.coerceAtLeast(0L)
+            }
+            val calculatedEndSourceUs = safeEffectiveInUs + (effectiveDurationUs * avgSpeed).roundToLong()
+            val rawEndSourceUs = if (clip.outUs > safeEffectiveInUs) {
                 minOf(clip.outUs, calculatedEndSourceUs)
             } else {
                 calculatedEndSourceUs
-            }.coerceAtLeast(effectiveInUs + 50_000L)
+            }
+            val finalEndSourceUs = (if (assetMaxUs != null && mediaKind != MediaKind.IMAGE) {
+                minOf(rawEndSourceUs, assetMaxUs)
+            } else {
+                rawEndSourceUs
+            }).coerceAtLeast(safeEffectiveInUs + 50_000L)
 
+            val needsClipping = mediaKind != MediaKind.IMAGE && (
+                safeEffectiveInUs > 10_000L ||
+                    (assetMaxUs != null && finalEndSourceUs + 50_000L < assetMaxUs)
+                )
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(asset.uri))
                 .apply {
-                    if (mediaKind != MediaKind.IMAGE) {
+                    if (needsClipping) {
                         setClippingConfiguration(
                             MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionUs(effectiveInUs)
+                                .setStartPositionUs(safeEffectiveInUs)
                                 .setEndPositionUs(finalEndSourceUs)
                                 .build()
                         )
@@ -722,7 +939,7 @@ object DanteExportEngine {
 
             // Apply constant speed OR multi-point speed ramp BEFORE DanteTransitionEffect
             val useSpeedCurve = studio.speedCurveEnabled && studio.speedPoints.size >= 2
-            val sourceClipSpanUs = (finalEndSourceUs - effectiveInUs).coerceAtLeast(100_000L)
+            val sourceClipSpanUs = (finalEndSourceUs - safeEffectiveInUs).coerceAtLeast(100_000L)
             if (mediaKind != MediaKind.IMAGE && (useSpeedCurve || abs(avgSpeed - 1f) > 0.01f)) {
                 if (!removeAudio) hasAudioEffects = true
                 if (!audioOnly) hasVideoEffects = true
@@ -772,6 +989,17 @@ object DanteExportEngine {
                 itemBuilder.setFrameRate(spec.fps.coerceIn(24, 60))
             }
 
+            val itemHasAudio = !removeAudio && when (mediaKind) {
+                MediaKind.IMAGE -> false
+                MediaKind.AUDIO -> true
+                MediaKind.VIDEO -> getSourceInfo(asset.uri)?.audioMime != null
+            }
+            if (itemHasAudio) {
+                hasAnyAudioItem = true
+            } else {
+                hasItemWithoutAudio = true
+            }
+
             builder.addItem(itemBuilder.build())
             usedClips += clip
             cursorUs = maxOf(cursorUs, startUs) + effectiveDurationUs
@@ -785,6 +1013,9 @@ object DanteExportEngine {
                 usedClips = usedClips,
                 hasVideoEffects = hasVideoEffects,
                 hasAudioEffects = hasAudioEffects,
+                hasAnyAudioItem = hasAnyAudioItem,
+                hasLeadingGap = hasLeadingGap,
+                needsForceAudioTrack = hasAnyAudioItem && hasItemWithoutAudio,
             )
         } else {
             null
@@ -839,9 +1070,8 @@ object DanteExportEngine {
         }
         if (overlayClips.isEmpty()) return null
 
-        val emptyBitmap = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-        overlayBitmaps += emptyBitmap
-        val scaleFactor = (spec.height.coerceAtLeast(360) / 1080f).coerceIn(0.35f, 2.0f)
+        val shortSide = minOf(spec.width.coerceAtLeast(360), spec.height.coerceAtLeast(360))
+        val scaleFactor = (shortSide / 1080f).coerceIn(0.45f, 2.2f)
 
         val overlays = mutableListOf<TextureOverlay>()
         for (clip in overlayClips) {
@@ -862,8 +1092,8 @@ object DanteExportEngine {
                 )
                 overlayBitmaps += bmp
                 overlays += object : BitmapOverlay() {
-                    override fun getBitmap(presentationTimeUs: Long): Bitmap =
-                        if (presentationTimeUs in startUs..endUs) bmp else emptyBitmap
+                    // Always return the same Bitmap instance so Media3 GL texture size never mutates mid-export.
+                    override fun getBitmap(presentationTimeUs: Long): Bitmap = bmp
 
                     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
                         if (presentationTimeUs !in startUs..endUs) return hidden
@@ -885,8 +1115,7 @@ object DanteExportEngine {
                 val bmp = drawStickerBitmap(studio.stickerId, scaleFactor)
                 overlayBitmaps += bmp
                 overlays += object : BitmapOverlay() {
-                    override fun getBitmap(presentationTimeUs: Long): Bitmap =
-                        if (presentationTimeUs in startUs..endUs) bmp else emptyBitmap
+                    override fun getBitmap(presentationTimeUs: Long): Bitmap = bmp
 
                     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
                         if (presentationTimeUs !in startUs..endUs) return hidden
@@ -1009,20 +1238,50 @@ object DanteExportEngine {
         return bmp
     }
 
-    private fun sourceVideoCodecMatches(context: Context, uriString: String, targetMime: String): Boolean {
+    private data class SourceMediaInfo(
+        val videoMime: String?,
+        val audioMime: String?,
+        val rotationDegrees: Int,
+        val width: Int,
+        val height: Int,
+        val isHdr: Boolean,
+    )
+
+    private fun inspectSourceMedia(context: Context, uriString: String): SourceMediaInfo? {
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(context, Uri.parse(uriString), null)
+            var videoMime: String? = null
+            var audioMime: String? = null
+            var rotation = 0
+            var width = 0
+            var height = 0
+            var isHdr = false
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/")) {
-                    return mime.equals(targetMime, ignoreCase = true)
+                if (mime.startsWith("video/") && videoMime == null) {
+                    videoMime = mime
+                    if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                        rotation = ((fmt.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360
+                    }
+                    if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                        width = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    }
+                    if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                        height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                        val transfer = fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                        isHdr = transfer == MediaFormat.COLOR_TRANSFER_ST2084 || transfer == MediaFormat.COLOR_TRANSFER_HLG
+                    }
+                } else if (mime.startsWith("audio/") && audioMime == null) {
+                    audioMime = mime
                 }
             }
-            false
+            SourceMediaInfo(videoMime, audioMime, rotation, width, height, isHdr)
         } catch (_: Exception) {
-            false
+            null
         } finally {
             runCatching { extractor.release() }
         }

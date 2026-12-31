@@ -24,12 +24,12 @@ import androidx.compose.ui.unit.dp
 import com.example.ui.theme.DanteCyan
 import com.example.ui.theme.DanteLine
 import com.example.ui.theme.DanteMuted
+import com.example.ui.theme.DanteSurfaceAlt
 import com.example.ui.theme.DanteSurfaceElevated
 import com.example.ui.theme.DanteText
 
 /**
- * Accessible 48.dp minimum touch-target Slider replacing Dante-cut's buggy 28px PanResponder Slider.
- * Zero stale closures — uses native Jetpack Compose Material 3 Slider.
+ * Accessible 48.dp minimum touch-target Slider styled for a crisp dark NLE inspector.
  */
 @Composable
 fun DanteLabeledSlider(
@@ -52,12 +52,20 @@ fun DanteLabeledSlider(
                 style = MaterialTheme.typography.bodyMedium,
                 color = DanteMuted,
             )
-            Text(
-                text = valueText,
-                style = MaterialTheme.typography.labelSmall,
-                color = DanteText,
-                fontWeight = FontWeight.Bold,
-            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(DanteSurfaceAlt)
+                    .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = valueText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteText,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
         Slider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
@@ -65,7 +73,7 @@ fun DanteLabeledSlider(
             onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange,
             colors = SliderDefaults.colors(
-                thumbColor = DanteCyan,
+                thumbColor = DanteText,
                 activeTrackColor = DanteCyan,
                 inactiveTrackColor = DanteLine,
             ),
@@ -83,14 +91,14 @@ fun DanteBadge(
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(DanteCyan.copy(alpha = 0.16f))
-            .border(1.dp, DanteCyan.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .clip(RoundedCornerShape(4.dp))
+            .background(DanteSurfaceAlt.copy(alpha = 0.9f))
+            .border(1.dp, DanteCyan.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             color = DanteCyan,
             fontWeight = FontWeight.Bold,
         )
@@ -107,14 +115,14 @@ fun DanteEmptyHint(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(DanteSurfaceElevated.copy(alpha = 0.55f))
-            .border(1.dp, DanteLine, RoundedCornerShape(18.dp))
-            .padding(24.dp),
+            .clip(RoundedCornerShape(8.dp))
+            .background(DanteSurfaceElevated.copy(alpha = 0.4f))
+            .border(1.dp, DanteLine, RoundedCornerShape(8.dp))
+            .padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
             icon()
         }
         Text(text = title, style = MaterialTheme.typography.titleMedium, color = DanteText)

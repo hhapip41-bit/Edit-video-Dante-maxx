@@ -18,7 +18,10 @@ import com.example.data.model.StudioParams
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.data.model.safeParseColorInt
+import com.example.data.model.TemplateMusicStyle
+import com.example.data.model.TemplateSfxKind
 import com.example.domain.TemplateCatalog
+import com.example.engine.DanteTemplateAudioEngine
 import com.example.domain.TimelineEngine
 import com.example.engine.DanteAutoCaptionEngine
 import com.example.engine.DanteEqualizerAudioProcessor
@@ -237,8 +240,57 @@ class DanteCutFeatureTest {
         assertEquals(2160, hLandscape)
         assertEquals(2, ExportVideoCodec.entries.size)
         assertEquals(40_000_000, ExportQuality.ULTRA_4K.bitrateBps)
-        assertEquals(8, TemplateCatalog.templates.size)
-        assertTrue(TemplateCatalog.templates.all { it.name.isNotBlank() && it.description.isNotBlank() })
+        assertEquals(14, TemplateCatalog.templates.size)
+        assertTrue(TemplateCatalog.featuredTemplates.isNotEmpty())
+        assertTrue(TemplateCatalog.templates.all { tpl ->
+            val hasAsymmetric = tpl.sceneDurationWeights.isNotEmpty() &&
+                tpl.sceneDurationWeights.distinct().size >= 2
+            val hasVariedTransitions = tpl.sceneTransitions.isNotEmpty() &&
+                tpl.sceneTransitions.distinct().size >= 2
+            tpl.name.isNotBlank() &&
+                tpl.description.isNotBlank() &&
+                tpl.beats.isNotEmpty() &&
+                tpl.recommendedClips >= 3 &&
+                tpl.totalDurationUs > 0L &&
+                tpl.musicBpm in 60..160 &&
+                tpl.eqBandsDb.size == 5 &&
+                tpl.musicLabel.isNotBlank() &&
+                hasAsymmetric &&
+                hasVariedTransitions &&
+                tpl.storyArcSummary.isNotBlank() &&
+                tpl.closingCaption.isNotBlank() &&
+                tpl.sceneCaptions.any { it.isNotBlank() }
+        })
+
+        // Verify procedural DSP music & SFX WAV synthesis produces audible stereo audio with reverb arc
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val outDir = File(context.cacheDir, "tpl_audio_test").apply { mkdirs() }
+        val bgmFile = File(outDir, "test_upbeat_v2.wav")
+        DanteTemplateAudioEngine.renderMusicTrackWav(TemplateMusicStyle.UPBEAT_REELS, 4_000_000L, 118, bgmFile)
+        assertTrue(bgmFile.exists())
+        val bgmBytes = bgmFile.readBytes()
+        assertEquals("RIFF", String(bgmBytes, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(bgmBytes, 8, 4, Charsets.US_ASCII))
+        assertTrue(bgmBytes.size > 44 + 44_100 * 4 * 2)
+        val bgmBuf = ByteBuffer.wrap(bgmBytes, 44, bgmBytes.size - 44).order(ByteOrder.LITTLE_ENDIAN)
+        var maxSample = 0
+        while (bgmBuf.remaining() >= 2) {
+            val s = abs(bgmBuf.short.toInt())
+            if (s > maxSample) maxSample = s
+        }
+        assertTrue("Expected audible warm BGM waveform, peak=$maxSample", maxSample > 1200)
+
+        val pianoFile = File(outDir, "test_piano_v2.wav")
+        DanteTemplateAudioEngine.renderMusicTrackWav(TemplateMusicStyle.NOSTALGIC_PIANO, 3_000_000L, 72, pianoFile)
+        assertTrue(pianoFile.exists() && pianoFile.length() > 44 + 44_100 * 4)
+
+        val sfxFile = File(outDir, "test_whoosh_v2.wav")
+        DanteTemplateAudioEngine.renderSfxWav(TemplateSfxKind.WHOOSH, sfxFile)
+        assertTrue(sfxFile.exists())
+        val sfxBytes = sfxFile.readBytes()
+        assertEquals("RIFF", String(sfxBytes, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(sfxBytes, 8, 4, Charsets.US_ASCII))
+        assertTrue(sfxBytes.size > 10_000)
     }
 
     @Test

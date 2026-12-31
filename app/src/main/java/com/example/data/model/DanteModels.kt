@@ -308,6 +308,34 @@ data class MarkerSnapshot(
     val label: String,
 )
 
+enum class TemplateMusicStyle(val labelId: String, val mood: String) {
+    NONE("Tanpa Musik", "Hening"),
+    UPBEAT_REELS("Upbeat Pop", "Energik & Cerah"),
+    CINEMATIC_AMBIENT("Ambient Sinematik", "Megah & Hangat"),
+    LUXURY_GROOVE("Lo-Fi Produk", "Elegan & Bersih"),
+    CYBER_BASS("Cyberpunk Bass", "Neon & Berenergi"),
+    NOSTALGIC_PIANO("Piano Kenangan", "Hangat & Emosional"),
+    PODCAST_BED("Lo-Fi Talk Bed", "Halus di Bawah Vokal"),
+}
+
+enum class TemplateSfxKind(val labelId: String, val durationUs: Long) {
+    NONE("Tanpa SFX", 0L),
+    WHOOSH("Whoosh Cut", 480_000L),
+    IMPACT("Bass Impact", 750_000L),
+    SHUTTER("Camera Shutter", 260_000L),
+    FLASH_POP("Flash Pop", 320_000L),
+    CHIME("Airy Chime", 680_000L),
+    RISER("Beat Riser", 950_000L),
+}
+
+enum class TemplateMotionStyle(val labelId: String) {
+    NONE("Statis"),
+    KEN_BURNS("Ken Burns"),
+    PUNCH_ZOOM("Punch Zoom"),
+    SMOOTH_DRIFT("Smooth Drift"),
+    DROP_PULSE("Beat Pulse"),
+}
+
 data class TemplatePreset(
     val id: String,
     val name: String,
@@ -318,4 +346,66 @@ data class TemplatePreset(
     val transition: TransitionKind,
     val clipDurationUs: Long,
     val titleOverlay: String,
-)
+    val subtitleOverlay: String = "",
+    val recommendedClips: Int = 4,
+    val accentHex: String = "#22D3EE",
+    val isFeatured: Boolean = false,
+    val previewImageKey: String = "reels",
+    val tags: List<String> = emptyList(),
+    val speedHint: Float = 1f,
+    val audioFx: AudioFxPreset = AudioFxPreset.NORMAL,
+    val textColorHex: String = "#FFFFFF",
+    val textBgHex: String? = null,
+    val textOutlineHex: String? = "#000000",
+    val beats: List<String> = emptyList(),
+    val musicStyle: TemplateMusicStyle = TemplateMusicStyle.UPBEAT_REELS,
+    val musicBpm: Int = 120,
+    val musicVolume: Float = 0.55f,
+    val introSfx: TemplateSfxKind = TemplateSfxKind.IMPACT,
+    val transitionSfx: TemplateSfxKind = TemplateSfxKind.WHOOSH,
+    val sfxVolume: Float = 0.72f,
+    val motionStyle: TemplateMotionStyle = TemplateMotionStyle.KEN_BURNS,
+    val enableSpeedCurve: Boolean = false,
+    val speedCurvePreset: List<Float> = listOf(1f, 1f, 1f, 1f, 1f),
+    val eqBandsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val fadeInUs: Long = 350_000L,
+    val fadeOutUs: Long = 650_000L,
+    val proHighlights: List<String> = emptyList(),
+    val sceneDurationWeights: List<Float> = emptyList(),
+    val sceneCaptions: List<String> = emptyList(),
+    val closingCaption: String = "",
+    val sceneTransitions: List<TransitionKind> = emptyList(),
+    val storyArcSummary: String = "",
+) {
+    fun durationForSceneUs(index: Int, totalScenes: Int = recommendedClips): Long {
+        val safeTotal = totalScenes.coerceAtLeast(1)
+        val weight = if (sceneDurationWeights.isNotEmpty()) {
+            sceneDurationWeights.getOrElse(index) {
+                val mapped = ((index.toFloat() / safeTotal.toFloat()) * sceneDurationWeights.size).toInt()
+                    .coerceIn(0, sceneDurationWeights.lastIndex)
+                sceneDurationWeights[mapped]
+            }.coerceIn(0.45f, 2.2f)
+        } else {
+            1f
+        }
+        return (clipDurationUs * weight).toLong().coerceIn(750_000L, 7_500_000L)
+    }
+
+    fun transitionForCut(index: Int, totalScenes: Int = recommendedClips): TransitionKind {
+        sceneTransitions.getOrNull(index)?.let { return it }
+        return if (index >= totalScenes - 1 && totalScenes > 1) TransitionKind.FADE else transition
+    }
+
+    val totalDurationUs: Long
+        get() {
+            val count = recommendedClips.coerceAtLeast(1)
+            return (0 until count).sumOf { durationForSceneUs(it, count) }.coerceAtLeast(clipDurationUs)
+        }
+
+    val musicLabel: String
+        get() = if (musicStyle == TemplateMusicStyle.NONE) {
+            "Tanpa musik latar"
+        } else {
+            "${musicStyle.labelId} • $musicBpm BPM"
+        }
+}

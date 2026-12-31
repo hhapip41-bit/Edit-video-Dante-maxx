@@ -36,11 +36,13 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +57,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -74,6 +77,7 @@ import com.example.data.model.MediaKind
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.domain.TimelineEngine
+import com.example.ui.theme.DanteBg
 import com.example.ui.theme.DanteCyan
 import com.example.ui.theme.DanteLine
 import com.example.ui.theme.DanteMuted
@@ -92,8 +96,9 @@ import com.example.ui.theme.TrackText
 import com.example.ui.theme.TrackVideo
 import kotlin.math.roundToInt
 
-private val GUTTER_WIDTH = 68.dp
-private val TRACK_HEIGHT = 60.dp
+private val GUTTER_WIDTH = 72.dp
+private val TRACK_HEIGHT = 56.dp
+private val RULER_HEIGHT = 28.dp
 
 @Composable
 fun TimelineBoard(
@@ -151,7 +156,7 @@ fun TimelineBoard(
                 }
             },
     ) {
-        // Control Row: interactive Snap toggle + quick add chips (all >=48dp touch area!)
+        // Crisp Concat-style Timeline Toolbar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -194,22 +199,22 @@ fun TimelineBoard(
                     onClick = onAddText,
                 )
             }
-            // Interactive Snap Toggle (fixes Dante-cut static non-clickable "Snap aktif" text!)
+            // Interactive Snap Toggle
             Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (snapping) DanteCyan.copy(alpha = 0.2f) else DanteSurface,
+                shape = RoundedCornerShape(4.dp),
+                color = if (snapping) DanteCyan.copy(alpha = 0.16f) else DanteSurface,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(4.dp))
                     .border(
                         1.dp,
                         if (snapping) DanteCyan else DanteLine,
-                        RoundedCornerShape(999.dp),
+                        RoundedCornerShape(4.dp),
                     )
                     .clickable(onClick = onToggleSnap),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -217,16 +222,18 @@ fun TimelineBoard(
                         Icons.Rounded.CenterFocusStrong,
                         contentDescription = "Snap magnetik",
                         tint = if (snapping) DanteCyan else DanteMuted,
-                        modifier = Modifier.size(15.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = if (snapping) "Snap" else "Bebas",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = if (snapping) "SNAP" else "BEBAS",
+                        style = MaterialTheme.typography.labelSmall,
                         color = if (snapping) DanteCyan else DanteMuted,
+                        fontWeight = FontWeight.Bold,
                     )
                 }
             }
         }
+        HorizontalDivider(thickness = 1.dp, color = DanteLine)
 
         // Scrollable multi-track grid
         Box(
@@ -236,21 +243,38 @@ fun TimelineBoard(
                 .verticalScroll(vScroll),
         ) {
             Row(modifier = Modifier.fillMaxWidth()) {
-                // Sticky Track Header Gutter
+                // Sticky Track Header Gutter with hairline divider
                 Column(
                     modifier = Modifier
                         .width(GUTTER_WIDTH)
-                        .padding(top = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .background(DanteSurfaceAlt),
                 ) {
+                    // Corner cell above track headers
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(RULER_HEIGHT)
+                            .background(Color(0xFF101216)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${(zoomPxPerSec / 64f).let { String.format(java.util.Locale.US, "%.1fx", it) }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DanteMuted,
+                            fontSize = 10.sp,
+                        )
+                    }
+                    HorizontalDivider(thickness = 1.dp, color = DanteLine)
                     tracks.sortedBy { it.sortIndex }.forEach { track ->
                         TrackGutterCell(
                             track = track,
                             onToggleMute = { onToggleTrackMute(track.id) },
                             onToggleLock = { onToggleTrackLock(track.id) },
                         )
+                        HorizontalDivider(thickness = 1.dp, color = DanteLine)
                     }
                 }
+                VerticalDivider(thickness = 1.dp, color = DanteLine)
 
                 // Horizontally Scrollable Ruler + Tracks Canvas
                 Box(
@@ -262,13 +286,13 @@ fun TimelineBoard(
                         modifier = Modifier
                             .width(timelineWidthDp)
                             .padding(end = 48.dp, bottom = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        // Time Ruler (tap or drag to scrub!)
+                        // Crisp Time Ruler with major & minor tick marks
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(28.dp)
+                                .height(RULER_HEIGHT)
+                                .background(Color(0xFF101216))
                                 .pointerInput(Unit) {
                                     detectTapGestures { offset ->
                                         onScrub((offset.x / currentPxPerUs.coerceAtLeast(1e-6f)).toLong())
@@ -286,6 +310,26 @@ fun TimelineBoard(
                                 },
                         ) {
                             val stepUs = if (safeDurationUs > 30_000_000L) 5_000_000L else 1_000_000L
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val majorStepPx = (stepUs / 1_000_000f) * zoomPxPerSec.dp.toPx()
+                                if (majorStepPx > 6f) {
+                                    val subTicks = if (majorStepPx > 50f) 4 else 2
+                                    val minorPx = majorStepPx / subTicks
+                                    var x = 0f
+                                    var idx = 0
+                                    while (x <= size.width) {
+                                        val isMajor = idx % subTicks == 0
+                                        drawLine(
+                                            color = if (isMajor) DanteMuted.copy(alpha = 0.65f) else DanteLine,
+                                            start = Offset(x, size.height - if (isMajor) 10.dp.toPx() else 5.dp.toPx()),
+                                            end = Offset(x, size.height),
+                                            strokeWidth = if (isMajor) 1.5f else 1f,
+                                        )
+                                        x += minorPx
+                                        idx++
+                                    }
+                                }
+                            }
                             var t = 0L
                             while (t <= safeDurationUs) {
                                 val xDp = ((t / 1_000_000f) * zoomPxPerSec).dp
@@ -293,8 +337,8 @@ fun TimelineBoard(
                                     text = TimelineEngine.formatDurationShort(t),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = DanteMuted,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.offset(x = xDp, y = 4.dp),
+                                    fontSize = 9.sp,
+                                    modifier = Modifier.offset(x = xDp + 2.dp, y = 3.dp),
                                 )
                                 t += stepUs
                             }
@@ -302,13 +346,14 @@ fun TimelineBoard(
                                 val mx = ((marker.timeUs / 1_000_000f) * zoomPxPerSec).dp
                                 Box(
                                     modifier = Modifier
-                                        .offset(x = mx, y = 18.dp)
+                                        .offset(x = mx - 3.dp, y = 18.dp)
                                         .size(6.dp)
                                         .clip(CircleShape)
                                         .background(DanteWarning)
                                 )
                             }
                         }
+                        HorizontalDivider(thickness = 1.dp, color = DanteLine)
 
                         // Track Lanes
                         tracks.sortedBy { it.sortIndex }.forEach { track ->
@@ -318,8 +363,7 @@ fun TimelineBoard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(TRACK_HEIGHT)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(DanteSurfaceAlt.copy(alpha = if (trackClips.isEmpty()) 0.45f else 0.9f))
+                                    .background(if (trackClips.isEmpty()) DanteBg.copy(alpha = 0.7f) else DanteSurface.copy(alpha = 0.92f))
                                     .pointerInput(track.id) {
                                         detectTapGestures { offset ->
                                             onSelectClip(null)
@@ -381,6 +425,7 @@ fun TimelineBoard(
                                     }
                                 }
                             }
+                            HorizontalDivider(thickness = 1.dp, color = DanteLine)
                         }
                     }
 
@@ -398,22 +443,30 @@ fun TimelineBoard(
                         }
                     }
 
-                    // White Playhead Line
+                    // Crisp NLE Playhead Line + Inverted Pentagon Handle
                     val playheadX = ((playheadUs / 1_000_000f) * zoomPxPerSec).dp
                     Box(
                         modifier = Modifier
                             .offset(x = playheadX - 1.dp)
-                            .width(2.dp)
-                            .height(((tracks.size * 66) + 40).dp)
-                            .background(Color.White),
+                            .width(1.5.dp)
+                            .height(((tracks.size * 57) + 40).dp)
+                            .background(DanteCyan),
                     )
-                    Box(
+                    Canvas(
                         modifier = Modifier
                             .offset(x = playheadX - 6.dp, y = 0.dp)
-                            .size(12.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Color.White),
-                    )
+                            .size(width = 12.dp, height = 14.dp),
+                    ) {
+                        val path = Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, 0f)
+                            lineTo(size.width, size.height * 0.58f)
+                            lineTo(size.width / 2f, size.height)
+                            lineTo(0f, size.height * 0.58f)
+                            close()
+                        }
+                        drawPath(path, color = DanteCyan)
+                    }
                 }
             }
         }
@@ -428,16 +481,16 @@ private fun TimelineActionChip(
     onClick: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(4.dp),
         color = if (highlighted) DanteCyan else DanteSurface,
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(10.dp))
-            .border(1.dp, if (highlighted) DanteCyan else DanteLine, RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(4.dp))
+            .border(1.dp, if (highlighted) DanteCyan else DanteLine, RoundedCornerShape(4.dp))
             .clickable(onClick = onClick),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -445,7 +498,7 @@ private fun TimelineActionChip(
                 icon,
                 contentDescription = label,
                 tint = if (highlighted) DanteOnCyan else DanteText,
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(14.dp),
             )
             Text(
                 text = label,
@@ -463,25 +516,58 @@ private fun TrackGutterCell(
     onToggleMute: () -> Unit,
     onToggleLock: () -> Unit,
 ) {
-    val shortLabel = track.name.ifBlank { TrackKind.fromName(track.kind).labelId }
+    val trackKind = TrackKind.fromName(track.kind)
+    val badgeColor = when (trackKind) {
+        TrackKind.VIDEO -> TrackVideo
+        TrackKind.AUDIO -> TrackAudio
+        TrackKind.TEXT -> TrackText
+        TrackKind.STICKER -> TrackSticker
+        TrackKind.OVERLAY -> TrackOverlay
+    }
+    val shortCode = when (trackKind) {
+        TrackKind.VIDEO -> "V"
+        TrackKind.AUDIO -> "A"
+        TrackKind.TEXT -> "T"
+        TrackKind.STICKER -> "S"
+        TrackKind.OVERLAY -> "O"
+    }
+    val shortLabel = track.name.ifBlank { trackKind.labelId }
     Column(
         modifier = Modifier
             .width(GUTTER_WIDTH)
             .height(TRACK_HEIGHT)
-            .clip(RoundedCornerShape(8.dp))
             .background(DanteSurfaceAlt)
-            .padding(horizontal = 2.dp),
+            .padding(horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text(
-            text = shortLabel,
-            style = MaterialTheme.typography.labelMedium,
-            color = DanteText,
-            fontSize = 10.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(badgeColor)
+                    .padding(horizontal = 3.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = shortCode,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Text(
+                text = shortLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = DanteText,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Row(horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
@@ -555,16 +641,16 @@ private fun ClipBlockItem(
             .width(widthDp.dp)
             .height(TRACK_HEIGHT - 4.dp),
     ) {
-        // Clip Body
+        // Sharp NLE Clip Body with subtle top accent stripe
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(4.dp))
                 .background(baseColor)
                 .border(
                     width = if (selected) 2.dp else 1.dp,
-                    color = if (selected) Color.White else baseColor.copy(alpha = 0.7f),
-                    shape = RoundedCornerShape(8.dp),
+                    color = if (selected) DanteCyan else Color.Black.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(4.dp),
                 )
                 .clickable(onClick = onSelect)
                 .pointerInput(clip.id, trackLocked) {
@@ -618,15 +704,24 @@ private fun ClipBlockItem(
                     }
                 }
             }
+            // Subtle top highlight stripe for NLE clip clarity
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .align(Alignment.TopCenter)
+                    .background(Color.White.copy(alpha = if (selected) 0.65f else 0.25f)),
+            )
             Text(
                 text = "${clip.name} · ${TimelineEngine.formatDurationShort(clip.durationUs)}",
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = Color.White,
+                fontSize = 10.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(horizontal = if (selected) 14.dp else 6.dp, vertical = 4.dp),
+                    .padding(horizontal = if (selected) 12.dp else 6.dp, vertical = 4.dp),
             )
             // Keyframe diamonds with accessible touch area (zero stale closures!)
             keyframes.forEach { kf ->

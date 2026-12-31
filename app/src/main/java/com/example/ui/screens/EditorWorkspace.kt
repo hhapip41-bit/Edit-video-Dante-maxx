@@ -38,9 +38,12 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
@@ -72,6 +75,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,6 +83,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -112,6 +117,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -458,101 +464,51 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     val project = state.project
     var resolutionMenuOpen by remember { mutableStateOf(false) }
 
-    Box(modifier = Modifier.fillMaxSize().background(DanteBg)) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // 1. Clean Top Bar (all 48.dp touch targets!)
-            if (!state.fullscreenPreview) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .windowInsetsPadding(
-                            WindowInsets.statusBars.union(
-                                WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-                            )
-                        )
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(
-                        onClick = { viewModel.navigateHome() },
-                        modifier = Modifier.testTag("editor_close_button"),
-                    ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Kembali ke beranda", tint = DanteText)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Box {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = DanteSurfaceAlt,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .border(1.dp, DanteLine, RoundedCornerShape(999.dp))
-                                .clickable { resolutionMenuOpen = true },
-                        ) {
-                            val shortSide = minOf(project?.width ?: 1080, project?.height ?: 1920)
-                            Text(
-                                text = "${shortSide}p · ${project?.fpsNum ?: 30}fps",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = DanteText,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = resolutionMenuOpen,
-                            onDismissRequest = { resolutionMenuOpen = false },
-                            containerColor = DanteSurfaceAlt,
-                        ) {
-                            listOf(
-                                Triple("9:16 • 30fps", AspectPreset.RATIO_9_16, 30),
-                                Triple("9:16 • 60fps", AspectPreset.RATIO_9_16, 60),
-                                Triple("16:9 • 30fps", AspectPreset.RATIO_16_9, 30),
-                                Triple("1:1 • 30fps", AspectPreset.RATIO_1_1, 30),
-                            ).forEach { (label, aspect, fps) ->
-                                DropdownMenuItem(
-                                    text = { Text(label, color = DanteText) },
-                                    onClick = {
-                                        resolutionMenuOpen = false
-                                        viewModel.updateProjectAspectAndFps(aspect, fps)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { viewModel.setActiveTool(EditorTool.EXPORT) },
-                        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.height(40.dp).testTag("editor_export_button"),
-                    ) {
-                        Text("Ekspor", fontWeight = FontWeight.ExtraBold)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                }
+    val dockItems = remember {
+        listOf(
+            DockItem("Bagi", Icons.Rounded.ContentCut, null) { viewModel.splitSelectedClip() },
+            DockItem("Overlay", Icons.Rounded.Layers, null) { launchOverlayPicker() },
+            DockItem("Chroma", Icons.Rounded.AutoFixHigh, EditorTool.CHROMA) { viewModel.setActiveTool(EditorTool.CHROMA) },
+            DockItem("Keyframe", Icons.Rounded.Diamond, EditorTool.KEYFRAME) { viewModel.setActiveTool(EditorTool.KEYFRAME) },
+            DockItem("Pangkas", Icons.Rounded.Tune, EditorTool.TRIM) { viewModel.setActiveTool(EditorTool.TRIM) },
+            DockItem("Speed", Icons.Rounded.Speed, EditorTool.SPEED) { viewModel.setActiveTool(EditorTool.SPEED) },
+            DockItem("Audio", Icons.Rounded.GraphicEq, EditorTool.AUDIO) { viewModel.setActiveTool(EditorTool.AUDIO) },
+            DockItem("Filter", Icons.Rounded.FilterVintage, EditorTool.FILTER) { viewModel.setActiveTool(EditorTool.FILTER) },
+            DockItem("Opasitas", Icons.Rounded.Opacity, EditorTool.OPACITY) { viewModel.setActiveTool(EditorTool.OPACITY) },
+            DockItem("Teks", Icons.Rounded.TextFields, EditorTool.TEXT) { viewModel.setActiveTool(EditorTool.TEXT) },
+            DockItem("Caption", Icons.Rounded.ClosedCaption, EditorTool.CAPTION) { viewModel.setActiveTool(EditorTool.CAPTION) },
+            DockItem("Stiker", Icons.Rounded.EmojiEmotions, EditorTool.STICKER) { viewModel.setActiveTool(EditorTool.STICKER) },
+            DockItem("Transisi", Icons.Rounded.SwapHoriz, EditorTool.TRANSITION) { viewModel.setActiveTool(EditorTool.TRANSITION) },
+            DockItem("Rekam", Icons.Rounded.Mic, EditorTool.VOICEOVER) { viewModel.setActiveTool(EditorTool.VOICEOVER) },
+            DockItem("TTS", Icons.Rounded.RecordVoiceOver, EditorTool.TTS) { viewModel.setActiveTool(EditorTool.TTS) },
+            DockItem("Rasio", Icons.Rounded.AspectRatio, EditorTool.RATIO) { viewModel.setActiveTool(EditorTool.RATIO) },
+            DockItem("Duplikat", Icons.Rounded.FileCopy, null) { viewModel.duplicateSelectedClip() },
+            DockItem("Hapus", Icons.Rounded.Delete, null) { viewModel.deleteSelectedClip() },
+        )
+    }
+
+    val previewStageContent: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF08090B))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val aspectRatio = remember(project?.width, project?.height) {
+                val w = (project?.width ?: 1080).coerceAtLeast(1).toFloat()
+                val h = (project?.height ?: 1920).coerceAtLeast(1).toFloat()
+                (w / h).coerceIn(0.45f, 2.4f)
             }
 
-            // 2. Aspect-Fitted Preview Stage
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(if (state.fullscreenPreview) 1f else 0.44f)
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
+                    .fillMaxHeight()
+                    .aspectRatio(aspectRatio)
+                    .background(Color(0xFF040507))
+                    .border(1.dp, DanteLine.copy(alpha = 0.7f), RoundedCornerShape(2.dp))
+                    .clip(RoundedCornerShape(2.dp)),
             ) {
-                val aspectRatio = remember(project?.width, project?.height) {
-                    val w = (project?.width ?: 1080).coerceAtLeast(1).toFloat()
-                    val h = (project?.height ?: 1920).coerceAtLeast(1).toFloat()
-                    (w / h).coerceIn(0.45f, 2.4f)
-                }
-
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .aspectRatio(aspectRatio)
-                        .background(Color(0xFF050507))
-                        .clip(RoundedCornerShape(4.dp)),
-                ) {
                     val canvasW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                     val canvasH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
@@ -587,9 +543,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     translationX = transitionVisual.shiftFractionX * canvasW
                                     rotationZ = activeStudio.rotation + keyframeRotationDelta
                                     alpha = keyframeOpacity * transitionVisual.alpha
-                                    if (mainColorEffect != null) {
-                                        renderEffect = mainColorEffect
-                                    }
+                                    renderEffect = mainColorEffect
                                 },
                         )
                     } else if (activeMedia != null && MediaKind.fromName(activeMedia.kind) == MediaKind.IMAGE) {
@@ -724,9 +678,7 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .graphicsLayer {
-                                                if (ovColorEffect != null) {
-                                                    renderEffect = ovColorEffect
-                                                }
+                                                renderEffect = ovColorEffect
                                             },
                                     )
                                 } else if (os.chromaEnabled) {
@@ -892,63 +844,186 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                     }
                 }
 
-                if (state.fullscreenPreview) {
-                    IconButton(
-                        onClick = { viewModel.setFullscreen(false) },
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .windowInsetsPadding(
-                                WindowInsets.statusBars.union(
-                                    WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start)
-                                )
+            if (state.fullscreenPreview) {
+                IconButton(
+                    onClick = { viewModel.setFullscreen(false) },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .windowInsetsPadding(
+                            WindowInsets.statusBars.union(
+                                WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Start)
                             )
-                            .padding(8.dp),
-                    ) {
-                        Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar layar penuh", tint = Color.White)
-                    }
+                        )
+                        .padding(8.dp),
+                ) {
+                    Icon(Icons.Rounded.FullscreenExit, contentDescription = "Keluar layar penuh", tint = Color.White)
                 }
             }
+        }
+    }
 
-            // 3. Uncluttered 48.dp Transport Bar (replaces cramped Unicode buttons!)
-            if (!state.fullscreenPreview) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .background(DanteSurface)
-                        .border(0.5.dp, DanteLine)
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = { viewModel.setFullscreen(true) }) {
-                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Layar penuh", tint = DanteText)
-                    }
-                    Text(
-                        text = TimelineEngine.formatTimecode(state.playheadUs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = DanteText,
+    val toolSheetContent: @Composable () -> Unit = {
+        val tool = state.activeTool
+        if (tool != null) {
+            EditorToolSheet(
+                tool = tool,
+                state = state,
+                exportState = exportState,
+                isBusy = isBusy,
+                onClose = { viewModel.setActiveTool(null) },
+                onUpdateSelected = { fn -> viewModel.updateSelectedClip(pushHistory = true, transform = fn) },
+                onUpdateSelectedLive = { fn -> viewModel.updateSelectedClip(pushHistory = false, transform = fn) },
+                onApplyFilter = viewModel::applyFilterToSelected,
+                onRemoveBackground = viewModel::removeBackgroundFromSelectedPhoto,
+                onSetTransition = viewModel::setClipTransition,
+                onAddText = viewModel::addTextOverlay,
+                onAddSticker = viewModel::addStickerOverlay,
+                onUpdateAspectFps = viewModel::updateProjectAspectAndFps,
+                onVoiceOverFinished = viewModel::addVoiceOverClip,
+                onTrimStartDelta = { delta ->
+                    state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, true, c.startUs + delta) }
+                },
+                onTrimEndDelta = { delta ->
+                    state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, false, c.startUs + c.durationUs + delta) }
+                },
+                onAddOverlayMedia = ::launchOverlayPicker,
+                onUpdateSpeedCurve = viewModel::updateSpeedCurve,
+                onAddKeyframeProp = viewModel::addKeyframeAtPlayhead,
+                onAddAllKeyframes = viewModel::addAllKeyframesAtPlayhead,
+                onDeleteKeyframe = viewModel::deleteKeyframe,
+                onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
+                onTranscribeClipOffline = viewModel::transcribeSelectedClipOffline,
+                onAddCaptionSegments = { segs, st -> viewModel.addCaptionSegments(segs, st, toastPrefix = "Dikte") },
+                onImportSrt = viewModel::importSrtFile,
+                onExportSrt = viewModel::exportCaptionsToSrt,
+                onDetectBeats = viewModel::detectBeatsOnSelectedClip,
+                onAutoAlignToBeats = viewModel::autoAlignClipsToBeats,
+                onRemoveSilence = viewModel::removeSilenceOnSelectedClip,
+                onConvertLongToShort = viewModel::convertLongToShort,
+                onSynthesizeTts = viewModel::synthesizeTtsToTimeline,
+                onAnalyzeVoiceFile = viewModel::analyzeVoiceSampleUri,
+                onAnalyzeVoiceRecording = viewModel::analyzeVoiceSampleFile,
+                onClearVoiceProfile = viewModel::clearVoiceProfile,
+                onUpdateCaptionText = viewModel::updateCaptionClipText,
+                onDeleteCaption = viewModel::deleteCaptionClip,
+                onStripFillers = viewModel::stripFillerWordsFromCaptions,
+                onSeekToTime = viewModel::seekToTimelineUs,
+                onStartExport = viewModel::startExport,
+                onCancelExport = viewModel::cancelExport,
+                onResetExport = viewModel::resetExportState,
+            )
+        }
+    }
+
+    val timelineBoardContent: @Composable () -> Unit = {
+        TimelineBoard(
+            tracks = state.tracks,
+            clips = state.clips,
+            markers = state.markers,
+            keyframes = state.keyframes,
+            mediaById = state.mediaById,
+            selectedClipId = state.selectedClipId,
+            playheadUs = state.playheadUs,
+            durationUs = state.durationUs,
+            snapping = state.snapping,
+            snapGuideUs = state.activeSnapGuideUs,
+            zoomPxPerSec = state.zoomPxPerSec,
+            waveformProvider = remember(waveformVersion) { { assetId -> viewModel.repo.getWaveformBars(assetId) } },
+            onToggleSnap = viewModel::toggleSnapping,
+            onZoomChange = viewModel::setZoom,
+            onAddMedia = {
+                runCatching {
+                    mediaPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                     )
-                    Spacer(Modifier.weight(1f))
-                    IconButton(
-                        onClick = { viewModel.togglePlaying() },
-                        modifier = Modifier.testTag("transport_play_button"),
+                }.onFailure {
+                    runCatching {
+                        documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
+                    }.onFailure {
+                        viewModel.showToast("Tidak dapat membuka pemilih media.")
+                    }
+                }
+            },
+            onAddOverlay = ::launchOverlayPicker,
+            onAddFile = {
+                runCatching {
+                    documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
+                }.onFailure {
+                    viewModel.showToast("Tidak dapat membuka pengelola file.")
+                }
+            },
+            onAddText = { viewModel.setActiveTool(EditorTool.TEXT) },
+            onAddAudioTrack = {
+                runCatching {
+                    audioTrackLauncherFallback(audioNewTrackPicker::launch)
+                }.onFailure {
+                    viewModel.addTrack(TrackKind.AUDIO)
+                }
+            },
+            onToggleTrackMute = viewModel::toggleTrackMute,
+            onToggleTrackLock = viewModel::toggleTrackLock,
+            onSelectClip = viewModel::selectClip,
+            onScrub = viewModel::scrubTo,
+            onScrubEnd = viewModel::endScrub,
+            onTrim = viewModel::trimClipEdge,
+            onReorder = viewModel::reorderClip,
+            onUpdateSnapGuide = viewModel::updateSnapGuide,
+            onClickTransitionJoin = { clipId -> viewModel.setActiveTool(EditorTool.TRANSITION, transitionClipId = clipId) },
+            onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
+            onRetimeKeyframe = viewModel::retimeKeyframe,
+        )
+    }
+
+    val transportBarContent: @Composable (showUndoRedo: Boolean) -> Unit = { showUndoRedo ->
+        Column(modifier = Modifier.fillMaxWidth().background(DanteSurface)) {
+            HorizontalDivider(thickness = 1.dp, color = DanteLine)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { viewModel.setFullscreen(true) }) {
+                    Icon(Icons.Rounded.Fullscreen, contentDescription = "Layar penuh", tint = DanteMuted, modifier = Modifier.size(20.dp))
+                }
+                Text(
+                    text = "${TimelineEngine.formatTimecode(state.playheadUs)} / ${TimelineEngine.formatDurationShort(state.durationUs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteText,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.weight(1f))
+                IconButton(
+                    onClick = { viewModel.togglePlaying() },
+                    modifier = Modifier.testTag("transport_play_button"),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(DanteCyan),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = if (state.isPlaying) "Jeda" else "Putar",
-                            tint = DanteCyan,
-                            modifier = Modifier.size(30.dp),
+                            tint = DanteOnCyan,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = { viewModel.addKeyframeAtPlayhead() }) {
-                        Icon(Icons.Rounded.Diamond, contentDescription = "Tambah keyframe", tint = DanteText, modifier = Modifier.size(20.dp))
-                    }
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = { viewModel.addKeyframeAtPlayhead() }) {
+                    Icon(Icons.Rounded.Diamond, contentDescription = "Tambah keyframe", tint = DanteText, modifier = Modifier.size(18.dp))
+                }
+                if (showUndoRedo) {
                     IconButton(onClick = { viewModel.undo() }, enabled = state.canUndo) {
                         Icon(
                             Icons.AutoMirrored.Rounded.Undo,
                             contentDescription = "Urungkan",
                             tint = if (state.canUndo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                     IconButton(onClick = { viewModel.redo() }, enabled = state.canRedo) {
@@ -956,147 +1031,249 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             Icons.AutoMirrored.Rounded.Redo,
                             contentDescription = "Ulangi",
                             tint = if (state.canRedo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                            modifier = Modifier.size(19.dp),
                         )
                     }
                 }
+            }
+            HorizontalDivider(thickness = 1.dp, color = DanteLine)
+        }
+    }
 
-                // 4. Multi-Track Timeline OR Active Tool Sheet
-                Box(modifier = Modifier.fillMaxWidth().weight(0.56f)) {
-                    if (state.activeTool != null) {
-                        EditorToolSheet(
-                            tool = state.activeTool!!,
-                            state = state,
-                            exportState = exportState,
-                            isBusy = isBusy,
-                            onClose = { viewModel.setActiveTool(null) },
-                            onUpdateSelected = { fn -> viewModel.updateSelectedClip(pushHistory = true, transform = fn) },
-                            onUpdateSelectedLive = { fn -> viewModel.updateSelectedClip(pushHistory = false, transform = fn) },
-                            onApplyFilter = viewModel::applyFilterToSelected,
-                            onRemoveBackground = viewModel::removeBackgroundFromSelectedPhoto,
-                            onSetTransition = viewModel::setClipTransition,
-                            onAddText = viewModel::addTextOverlay,
-                            onAddSticker = viewModel::addStickerOverlay,
-                            onUpdateAspectFps = viewModel::updateProjectAspectAndFps,
-                            onVoiceOverFinished = viewModel::addVoiceOverClip,
-                            onTrimStartDelta = { delta ->
-                                state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, true, c.startUs + delta) }
-                            },
-                            onTrimEndDelta = { delta ->
-                                state.selectedClip?.let { c -> viewModel.trimClipEdge(c.id, false, c.startUs + c.durationUs + delta) }
-                            },
-                            onAddOverlayMedia = ::launchOverlayPicker,
-                            onUpdateSpeedCurve = viewModel::updateSpeedCurve,
-                            onAddKeyframeProp = viewModel::addKeyframeAtPlayhead,
-                            onAddAllKeyframes = viewModel::addAllKeyframesAtPlayhead,
-                            onDeleteKeyframe = viewModel::deleteKeyframe,
-                            onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
-                            onTranscribeClipOffline = viewModel::transcribeSelectedClipOffline,
-                            onAddCaptionSegments = { segs, st -> viewModel.addCaptionSegments(segs, st, toastPrefix = "Dikte") },
-                            onImportSrt = viewModel::importSrtFile,
-                            onExportSrt = viewModel::exportCaptionsToSrt,
-                            onDetectBeats = viewModel::detectBeatsOnSelectedClip,
-                            onAutoAlignToBeats = viewModel::autoAlignClipsToBeats,
-                            onRemoveSilence = viewModel::removeSilenceOnSelectedClip,
-                            onConvertLongToShort = viewModel::convertLongToShort,
-                            onSynthesizeTts = viewModel::synthesizeTtsToTimeline,
-                            onAnalyzeVoiceFile = viewModel::analyzeVoiceSampleUri,
-                            onAnalyzeVoiceRecording = viewModel::analyzeVoiceSampleFile,
-                            onClearVoiceProfile = viewModel::clearVoiceProfile,
-                            onUpdateCaptionText = viewModel::updateCaptionClipText,
-                            onDeleteCaption = viewModel::deleteCaptionClip,
-                            onStripFillers = viewModel::stripFillerWordsFromCaptions,
-                            onSeekToTime = viewModel::seekToTimelineUs,
-                            onStartExport = viewModel::startExport,
-                            onCancelExport = viewModel::cancelExport,
-                            onResetExport = viewModel::resetExportState,
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(DanteBg)) {
+        val isDesktopLayout = maxWidth >= 840.dp
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. Concat-style Compact Top Studio Header Bar
+            if (!state.fullscreenPreview) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(DanteSurface)
+                        .windowInsetsPadding(
+                            WindowInsets.statusBars.union(
+                                WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
                         )
-                    } else {
-                        TimelineBoard(
-                            tracks = state.tracks,
-                            clips = state.clips,
-                            markers = state.markers,
-                            keyframes = state.keyframes,
-                            mediaById = state.mediaById,
-                            selectedClipId = state.selectedClipId,
-                            playheadUs = state.playheadUs,
-                            durationUs = state.durationUs,
-                            snapping = state.snapping,
-                            snapGuideUs = state.activeSnapGuideUs,
-                            zoomPxPerSec = state.zoomPxPerSec,
-                            waveformProvider = remember(waveformVersion) { { assetId -> viewModel.repo.getWaveformBars(assetId) } },
-                            onToggleSnap = viewModel::toggleSnapping,
-                            onZoomChange = viewModel::setZoom,
-                            onAddMedia = {
-                                runCatching {
-                                    mediaPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                    )
-                                }.onFailure {
-                                    runCatching {
-                                        documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
-                                    }.onFailure {
-                                        viewModel.showToast("Tidak dapat membuka pemilih media.")
-                                    }
-                                }
-                            },
-                            onAddOverlay = ::launchOverlayPicker,
-                            onAddFile = {
-                                runCatching {
-                                    documentPicker.launch(arrayOf("video/*", "image/*", "audio/*"))
-                                }.onFailure {
-                                    viewModel.showToast("Tidak dapat membuka pengelola file.")
-                                }
-                            },
-                            onAddText = { viewModel.setActiveTool(EditorTool.TEXT) },
-                            onAddAudioTrack = {
-                                runCatching {
-                                    audioTrackLauncherFallback(audioNewTrackPicker::launch)
-                                }.onFailure {
-                                    viewModel.addTrack(TrackKind.AUDIO)
-                                }
-                            },
-                            onToggleTrackMute = viewModel::toggleTrackMute,
-                            onToggleTrackLock = viewModel::toggleTrackLock,
-                            onSelectClip = viewModel::selectClip,
-                            onScrub = viewModel::scrubTo,
-                            onScrubEnd = viewModel::endScrub,
-                            onTrim = viewModel::trimClipEdge,
-                            onReorder = viewModel::reorderClip,
-                            onUpdateSnapGuide = viewModel::updateSnapGuide,
-                            onClickTransitionJoin = { clipId -> viewModel.setActiveTool(EditorTool.TRANSITION, transitionClipId = clipId) },
-                            onSeekKeyframe = { t -> viewModel.scrubTo(t); viewModel.endScrub() },
-                            onRetimeKeyframe = viewModel::retimeKeyframe,
-                        )
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(
+                        onClick = { viewModel.navigateHome() },
+                        modifier = Modifier.testTag("editor_close_button"),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Kembali ke beranda", tint = DanteText, modifier = Modifier.size(20.dp))
                     }
-                }
-
-                // 5. Modern Vector Bottom Editor Dock (respecting navigationBars insets!)
-                val dockItems = remember {
-                    listOf(
-                        DockItem("Bagi", Icons.Rounded.ContentCut) { viewModel.splitSelectedClip() },
-                        DockItem("Overlay", Icons.Rounded.Layers) { launchOverlayPicker() },
-                        DockItem("Chroma", Icons.Rounded.AutoFixHigh) { viewModel.setActiveTool(EditorTool.CHROMA) },
-                        DockItem("Keyframe", Icons.Rounded.Diamond) { viewModel.setActiveTool(EditorTool.KEYFRAME) },
-                        DockItem("Pangkas", Icons.Rounded.Tune) { viewModel.setActiveTool(EditorTool.TRIM) },
-                        DockItem("Speed", Icons.Rounded.Speed) { viewModel.setActiveTool(EditorTool.SPEED) },
-                        DockItem("Audio", Icons.Rounded.GraphicEq) { viewModel.setActiveTool(EditorTool.AUDIO) },
-                        DockItem("Filter", Icons.Rounded.FilterVintage) { viewModel.setActiveTool(EditorTool.FILTER) },
-                        DockItem("Opasitas", Icons.Rounded.Opacity) { viewModel.setActiveTool(EditorTool.OPACITY) },
-                        DockItem("Teks", Icons.Rounded.TextFields) { viewModel.setActiveTool(EditorTool.TEXT) },
-                        DockItem("Caption", Icons.Rounded.ClosedCaption) { viewModel.setActiveTool(EditorTool.CAPTION) },
-                        DockItem("Stiker", Icons.Rounded.EmojiEmotions) { viewModel.setActiveTool(EditorTool.STICKER) },
-                        DockItem("Transisi", Icons.Rounded.SwapHoriz) { viewModel.setActiveTool(EditorTool.TRANSITION) },
-                        DockItem("Rekam", Icons.Rounded.Mic) { viewModel.setActiveTool(EditorTool.VOICEOVER) },
-                        DockItem("TTS", Icons.Rounded.RecordVoiceOver) { viewModel.setActiveTool(EditorTool.TTS) },
-                        DockItem("Rasio", Icons.Rounded.AspectRatio) { viewModel.setActiveTool(EditorTool.RATIO) },
-                        DockItem("Duplikat", Icons.Rounded.FileCopy) { viewModel.duplicateSelectedClip() },
-                        DockItem("Hapus", Icons.Rounded.Delete) { viewModel.deleteSelectedClip() },
+                    Text(
+                        text = project?.name ?: "Dante Cut",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = DanteText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                     )
+                    if (isDesktopLayout) {
+                        IconButton(onClick = { viewModel.undo() }, enabled = state.canUndo) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Undo,
+                                contentDescription = "Urungkan",
+                                tint = if (state.canUndo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        IconButton(onClick = { viewModel.redo() }, enabled = state.canRedo) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Redo,
+                                contentDescription = "Ulangi",
+                                tint = if (state.canRedo) DanteText else DanteMuted.copy(alpha = 0.35f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Box {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = DanteSurfaceAlt,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(4.dp))
+                                .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                                .clickable { resolutionMenuOpen = true },
+                        ) {
+                            val shortSide = minOf(project?.width ?: 1080, project?.height ?: 1920)
+                            Text(
+                                text = "${shortSide}p · ${project?.fpsNum ?: 30}fps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DanteText,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = resolutionMenuOpen,
+                            onDismissRequest = { resolutionMenuOpen = false },
+                            containerColor = DanteSurfaceAlt,
+                        ) {
+                            listOf(
+                                Triple("9:16 • 30fps", AspectPreset.RATIO_9_16, 30),
+                                Triple("9:16 • 60fps", AspectPreset.RATIO_9_16, 60),
+                                Triple("16:9 • 30fps", AspectPreset.RATIO_16_9, 30),
+                                Triple("1:1 • 30fps", AspectPreset.RATIO_1_1, 30),
+                            ).forEach { (label, aspect, fps) ->
+                                DropdownMenuItem(
+                                    text = { Text(label, color = DanteText) },
+                                    onClick = {
+                                        resolutionMenuOpen = false
+                                        viewModel.updateProjectAspectAndFps(aspect, fps)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = { viewModel.setActiveTool(EditorTool.EXPORT) },
+                        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .height(38.dp)
+                            .testTag("editor_export_button"),
+                    ) {
+                        Text("Ekspor", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.ExtraBold)
+                    }
+                    Spacer(Modifier.width(4.dp))
                 }
+                HorizontalDivider(thickness = 1.dp, color = DanteLine)
+            }
+
+            if (state.fullscreenPreview) {
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    previewStageContent()
+                }
+            } else if (isDesktopLayout) {
+                // TRUE CONCAT 3-PANE DESKTOP NLE LAYOUT: Left Tool Rail | Center Monitor | Right Inspector / Bottom Full-Width Timeline
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.55f),
+                ) {
+                    // Left Vertical Tool Rail
+                    LazyColumn(
+                        modifier = Modifier
+                            .width(74.dp)
+                            .fillMaxHeight()
+                            .background(DanteSurface)
+                            .padding(vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(dockItems, key = { it.label }) { item ->
+                            val isActive = item.tool != null && state.activeTool == item.tool
+                            Column(
+                                modifier = Modifier
+                                    .width(66.dp)
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (isActive) DanteCyan.copy(alpha = 0.16f) else Color.Transparent)
+                                    .border(
+                                        width = if (isActive) 1.dp else 0.dp,
+                                        color = if (isActive) DanteCyan.copy(alpha = 0.6f) else Color.Transparent,
+                                        shape = RoundedCornerShape(6.dp),
+                                    )
+                                    .clickable(onClick = item.onClick),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    item.icon,
+                                    contentDescription = item.label,
+                                    tint = if (isActive) DanteCyan else DanteText,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isActive) DanteCyan else DanteMuted,
+                                    maxLines = 1,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        }
+                    }
+                    VerticalDivider(thickness = 1.dp, color = DanteLine)
+
+                    // Center Monitor + Transport
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    ) {
+                        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                            previewStageContent()
+                        }
+                        transportBarContent(false)
+                    }
+                    VerticalDivider(thickness = 1.dp, color = DanteLine)
+
+                    // Right Contextual Inspector Panel (always visible like Concat!)
+                    Box(
+                        modifier = Modifier
+                            .width(316.dp)
+                            .fillMaxHeight()
+                            .background(DanteSurface),
+                    ) {
+                        if (state.activeTool != null) {
+                            toolSheetContent()
+                        } else {
+                            ConcatInspectorSummary(
+                                selectedClipName = state.selectedClip?.name,
+                                selectedClipDurationUs = state.selectedClip?.durationUs,
+                                totalClips = state.clips.size,
+                                trackCount = state.tracks.size,
+                                aspectLabel = project?.let { "${it.width}×${it.height} · ${it.fpsNum}fps" } ?: "1080×1920 · 30fps",
+                                onOpenTool = { viewModel.setActiveTool(it) },
+                                onSplit = { viewModel.splitSelectedClip() },
+                                onDuplicate = { viewModel.duplicateSelectedClip() },
+                                onDelete = { viewModel.deleteSelectedClip() },
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = DanteLine)
+                // Full-width bottom Multi-Track Timeline
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.45f)
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars.union(
+                                WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                            )
+                        ),
+                ) {
+                    timelineBoardContent()
+                }
+            } else {
+                // COMPACT PHONE NLE LAYOUT: Monitor -> Transport -> Timeline/Inspector -> Flat Tool Dock
+                Box(modifier = Modifier.fillMaxWidth().weight(0.43f)) {
+                    previewStageContent()
+                }
+                transportBarContent(true)
+                Box(modifier = Modifier.fillMaxWidth().weight(0.57f)) {
+                    if (state.activeTool != null) {
+                        toolSheetContent()
+                    } else {
+                        timelineBoardContent()
+                    }
+                }
+                HorizontalDivider(thickness = 1.dp, color = DanteLine)
                 LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(DanteBg)
+                        .background(DanteSurface)
                         .windowInsetsPadding(
                             WindowInsets.navigationBars.union(
                                 WindowInsets.displayCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
@@ -1106,18 +1283,36 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(dockItems, key = { it.label }) { item ->
+                        val isActive = item.tool != null && state.activeTool == item.tool
                         Column(
                             modifier = Modifier
-                                .width(66.dp)
-                                .height(60.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .width(64.dp)
+                                .height(56.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isActive) DanteCyan.copy(alpha = 0.16f) else Color.Transparent)
+                                .border(
+                                    width = if (isActive) 1.dp else 0.dp,
+                                    color = if (isActive) DanteCyan.copy(alpha = 0.55f) else Color.Transparent,
+                                    shape = RoundedCornerShape(6.dp),
+                                )
                                 .clickable(onClick = item.onClick),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            Icon(item.icon, contentDescription = item.label, tint = DanteText, modifier = Modifier.size(21.dp))
-                            Spacer(Modifier.height(4.dp))
-                            Text(item.label, style = MaterialTheme.typography.labelMedium, color = DanteMuted, maxLines = 1, fontSize = 11.sp)
+                            Icon(
+                                item.icon,
+                                contentDescription = item.label,
+                                tint = if (isActive) DanteCyan else DanteText,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                item.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isActive) DanteCyan else DanteMuted,
+                                maxLines = 1,
+                                fontSize = 10.sp,
+                            )
                         }
                     }
                 }
@@ -1152,9 +1347,186 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
     }
 }
 
+@Composable
+private fun ConcatInspectorSummary(
+    selectedClipName: String?,
+    selectedClipDurationUs: Long?,
+    totalClips: Int,
+    trackCount: Int,
+    aspectLabel: String,
+    onOpenTool: (EditorTool) -> Unit,
+    onSplit: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .background(DanteSurfaceAlt)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "INSPECTOR",
+                style = MaterialTheme.typography.labelSmall,
+                color = DanteText,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = if (selectedClipName != null) "KLIP AKTIF" else "PROYEK",
+                style = MaterialTheme.typography.labelSmall,
+                color = DanteCyan,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        HorizontalDivider(thickness = 1.dp, color = DanteLine)
+
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(DanteSurfaceAlt)
+                    .border(1.dp, DanteLine, RoundedCornerShape(6.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = selectedClipName ?: "Tidak ada klip dipilih",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = DanteText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (selectedClipDurationUs != null) {
+                        "Durasi: ${TimelineEngine.formatTimecode(selectedClipDurationUs)}"
+                    } else {
+                        "$totalClips klip · $trackCount trek · $aspectLabel"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteMuted,
+                )
+            }
+
+            if (selectedClipName != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = DanteSurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                            .clickable(onClick = onSplit),
+                    ) {
+                        Text(
+                            text = "Bagi",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DanteText,
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = DanteSurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                            .clickable(onClick = onDuplicate),
+                    ) {
+                        Text(
+                            text = "Duplikat",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = DanteText,
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = DanteSurfaceAlt,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                            .clickable(onClick = onDelete),
+                    ) {
+                        Text(
+                            text = "Hapus",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = com.example.ui.theme.DanteDanger,
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "PANEL CEPAT",
+                style = MaterialTheme.typography.labelSmall,
+                color = DanteMuted,
+                fontWeight = FontWeight.Bold,
+            )
+
+            val shortcuts = listOf(
+                Pair("Filter & Warna", EditorTool.FILTER),
+                Pair("Kecepatan", EditorTool.SPEED),
+                Pair("Audio & EQ", EditorTool.AUDIO),
+                Pair("Auto Caption", EditorTool.CAPTION),
+                Pair("Teks Overlay", EditorTool.TEXT),
+                Pair("Chroma Key", EditorTool.CHROMA),
+                Pair("Transisi", EditorTool.TRANSITION),
+                Pair("Suara TTS", EditorTool.TTS),
+            )
+            shortcuts.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    pair.forEach { (label, tool) ->
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = DanteSurfaceAlt,
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .border(1.dp, DanteLine, RoundedCornerShape(4.dp))
+                                .clickable { onOpenTool(tool) },
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = DanteText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private data class DockItem(
     val label: String,
     val icon: ImageVector,
+    val tool: EditorTool? = null,
     val onClick: () -> Unit,
 )
 
