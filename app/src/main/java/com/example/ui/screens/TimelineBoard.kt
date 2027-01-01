@@ -4,9 +4,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,8 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,8 +52,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -137,24 +144,33 @@ fun TimelineBoard(
     val density = LocalDensity.current
     val hScroll = rememberScrollState()
     val vScroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     val safeDurationUs = maxOf(durationUs, 4_000_000L)
     val dpPerSec = zoomPxPerSec.dp
     val pxPerUs = with(density) { (dpPerSec.toPx()) / 1_000_000f }
     val timelineWidthDp = maxOf(340f, (safeDurationUs / 1_000_000f) * zoomPxPerSec + 120f).dp
     val currentZoom by rememberUpdatedState(zoomPxPerSec)
     val currentPxPerUs by rememberUpdatedState(pxPerUs)
+    val currentPlayheadUs by rememberUpdatedState(playheadUs)
+
+    fun applyZoomAnchored(targetZoomRaw: Float) {
+        val prevZoom = currentZoom.coerceAtLeast(1f)
+        val nextZoom = targetZoomRaw.coerceIn(16f, 320f)
+        if (kotlin.math.abs(nextZoom - prevZoom) < 0.05f) return
+        val prevPxPerUs = with(density) { prevZoom.dp.toPx() / 1_000_000f }
+        val nextPxPerUs = with(density) { nextZoom.dp.toPx() / 1_000_000f }
+        val playheadViewportX = currentPlayheadUs * prevPxPerUs - hScroll.value
+        val desiredScroll = (currentPlayheadUs * nextPxPerUs - playheadViewportX).roundToInt().coerceAtLeast(0)
+        onZoomChange(nextZoom)
+        scope.launch {
+            hScroll.scrollTo(desiredScroll)
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(DanteSurface)
-            .pointerInput(Unit) {
-                detectTransformGestures { _, _, zoom, _ ->
-                    if (zoom != 1f) {
-                        onZoomChange(currentZoom * zoom)
-                    }
-                }
-            },
+            .background(DanteSurface),
     ) {
         // Crisp Concat-style Timeline Toolbar
         Row(
@@ -229,17 +245,102 @@ fun TimelineBoard(
                         style = MaterialTheme.typography.labelSmall,
                         color = if (snapping) DanteCyan else DanteMuted,
                         fontWeight = FontWeight.Bold,
+                        fontSize = 10.sp,
                     )
                 }
             }
         }
         HorizontalDivider(thickness = 1.dp, color = DanteLine)
 
-        // Scrollable multi-track grid
+        // Dedicated Timeline Zoom Bar (Zoom Out / Slider / Zoom In / Reset)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0E1117))
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = { applyZoomAnchored(zoomPxPerSec * 0.72f) },
+                enabled = zoomPxPerSec > 16.5f,
+                modifier = Modifier.testTag("timeline_zoom_out"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ZoomOut,
+                    contentDescription = "Perkecil timeline",
+                    tint = if (zoomPxPerSec > 16.5f) DanteText else DanteMuted.copy(alpha = 0.4f),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            androidx.compose.material3.Slider(
+                value = zoomPxPerSec.coerceIn(16f, 320f),
+                onValueChange = { applyZoomAnchored(it) },
+                valueRange = 16f..320f,
+                colors = androidx.compose.material3.SliderDefaults.colors(
+                    thumbColor = DanteCyan,
+                    activeTrackColor = DanteCyan,
+                    inactiveTrackColor = DanteLine,
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(28.dp)
+                    .testTag("timeline_zoom_slider"),
+            )
+            IconButton(
+                onClick = { applyZoomAnchored(zoomPxPerSec * 1.38f) },
+                enabled = zoomPxPerSec < 319f,
+                modifier = Modifier.testTag("timeline_zoom_in"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ZoomIn,
+                    contentDescription = "Perbesar timeline",
+                    tint = if (zoomPxPerSec < 319f) DanteText else DanteMuted.copy(alpha = 0.4f),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(DanteCyan.copy(alpha = 0.14f))
+                    .border(1.dp, DanteCyan.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                    .clickable { applyZoomAnchored(64f) }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("timeline_zoom_reset"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = String.format(java.util.Locale.US, "%.1fx", zoomPxPerSec / 64f),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DanteCyan,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+        HorizontalDivider(thickness = 1.dp, color = DanteLine)
+
+        // Scrollable multi-track grid with conflict-free 2-finger pinch-to-zoom
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                if (kotlin.math.abs(zoomChange - 1f) > 0.01f) {
+                                    applyZoomAnchored(currentZoom * zoomChange)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
                 .verticalScroll(vScroll),
         ) {
             Row(modifier = Modifier.fillMaxWidth()) {
@@ -249,18 +350,20 @@ fun TimelineBoard(
                         .width(GUTTER_WIDTH)
                         .background(DanteSurfaceAlt),
                 ) {
-                    // Corner cell above track headers
+                    // Corner cell above track headers (tap to reset zoom to 1.0x)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(RULER_HEIGHT)
-                            .background(Color(0xFF101216)),
+                            .background(Color(0xFF101216))
+                            .clickable { applyZoomAnchored(64f) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "${(zoomPxPerSec / 64f).let { String.format(java.util.Locale.US, "%.1fx", it) }}",
+                            text = String.format(java.util.Locale.US, "%.1fx", zoomPxPerSec / 64f),
                             style = MaterialTheme.typography.labelSmall,
-                            color = DanteMuted,
+                            color = DanteCyan,
+                            fontWeight = FontWeight.Bold,
                             fontSize = 10.sp,
                         )
                     }
@@ -309,11 +412,22 @@ fun TimelineBoard(
                                     }
                                 },
                         ) {
-                            val stepUs = if (safeDurationUs > 30_000_000L) 5_000_000L else 1_000_000L
+                            val stepUs = when {
+                                zoomPxPerSec >= 180f -> 500_000L
+                                zoomPxPerSec >= 85f -> 1_000_000L
+                                zoomPxPerSec >= 42f -> 2_000_000L
+                                zoomPxPerSec >= 24f -> 5_000_000L
+                                else -> 10_000_000L
+                            }
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 val majorStepPx = (stepUs / 1_000_000f) * zoomPxPerSec.dp.toPx()
                                 if (majorStepPx > 6f) {
-                                    val subTicks = if (majorStepPx > 50f) 4 else 2
+                                    val subTicks = when {
+                                        stepUs == 500_000L -> 5
+                                        stepUs == 5_000_000L -> 5
+                                        majorStepPx > 50f -> 4
+                                        else -> 2
+                                    }
                                     val minorPx = majorStepPx / subTicks
                                     var x = 0f
                                     var idx = 0
@@ -333,8 +447,15 @@ fun TimelineBoard(
                             var t = 0L
                             while (t <= safeDurationUs) {
                                 val xDp = ((t / 1_000_000f) * zoomPxPerSec).dp
+                                val tickLabel = if (stepUs == 500_000L) {
+                                    val secs = t / 1_000_000L
+                                    val tenths = (t % 1_000_000L) / 100_000L
+                                    String.format(java.util.Locale.US, "%d.%ds", secs, tenths)
+                                } else {
+                                    TimelineEngine.formatDurationShort(t)
+                                }
                                 Text(
-                                    text = TimelineEngine.formatDurationShort(t),
+                                    text = tickLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = DanteMuted,
                                     fontSize = 9.sp,

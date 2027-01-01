@@ -104,6 +104,7 @@ import com.example.data.model.FilterPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
 import com.example.data.model.StudioParams
+import com.example.data.model.TextAnimationKind
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.data.model.safeParseColorInt
@@ -119,7 +120,12 @@ import com.example.engine.VoiceOverRecorder
 import com.example.engine.VoiceProfile
 import com.example.ui.EditorTool
 import com.example.ui.EditorUiState
+import com.example.ui.components.CaptionStylePreviewCard
 import com.example.ui.components.DanteLabeledSlider
+import com.example.ui.components.TextAnimationPreviewCard
+import com.example.ui.components.TextLivePreviewStage
+import com.example.ui.components.TransitionPreviewCard
+import com.example.ui.components.rememberEffectLoopProgress
 import com.example.ui.theme.DanteCyan
 import com.example.ui.theme.DanteDanger
 import com.example.ui.theme.DanteLine
@@ -147,7 +153,7 @@ fun EditorToolSheet(
     onApplyFilter: (FilterPreset) -> Unit,
     onRemoveBackground: () -> Unit,
     onSetTransition: (clipId: String, TransitionKind, Long) -> Unit,
-    onAddText: (String, String) -> Unit,
+    onAddText: (String, String, TextAnimationKind) -> Unit,
     onAddSticker: (StickerItem) -> Unit,
     onUpdateAspectFps: (AspectPreset, Int) -> Unit,
     onVoiceOverFinished: (File, Long) -> Unit,
@@ -733,16 +739,27 @@ fun EditorToolSheet(
                 EditorTool.TEXT -> {
                     val keyboard = LocalSoftwareKeyboardController.current
                     val focusManager = LocalFocusManager.current
-                    var textInput by remember { mutableStateOf("") }
+                    val selectedTextClip = selected?.takeIf { studio.textContent != null }
+                    var textInput by remember(selectedTextClip?.id) { mutableStateOf(selectedTextClip?.let { studio.textContent } ?: "") }
                     val palette = listOf("#FFFFFF", "#06B6D4", "#F59E0B", "#FF6B6B", "#4ADE80", "#0A0A0D")
-                    var selectedColor by remember { mutableStateOf("#FFFFFF") }
+                    var selectedColor by remember(selectedTextClip?.id) { mutableStateOf(selectedTextClip?.let { studio.textColorHex } ?: "#FFFFFF") }
+                    var selectedAnim by remember(selectedTextClip?.id) { mutableStateOf(selectedTextClip?.let { studio.textAnimation } ?: TextAnimationKind.POP_IN) }
+                    val loopPhase = rememberEffectLoopProgress(durationMs = 2400, label = "text_effect_loop")
+
+                    TextLivePreviewStage(
+                        text = textInput,
+                        colorHex = selectedColor,
+                        animationKind = selectedAnim,
+                        loopPhase = loopPhase,
+                    )
                     OutlinedTextField(
                         value = textInput,
                         onValueChange = { if (it.length <= 200) textInput = it },
-                        label = { Text("Tulis teks overlay") },
+                        label = { Text(if (selectedTextClip != null) "Ubah teks terpilih" else "Tulis teks overlay") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("text_overlay_input"),
                     )
+                    Text("Warna Teks", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         palette.forEach { hex ->
                             val swatchColor = Color(safeParseColorInt(hex))
@@ -757,20 +774,83 @@ fun EditorToolSheet(
                                         color = if (selectedColor == hex) DanteCyan else DanteLine,
                                         shape = CircleShape,
                                     )
-                                    .clickable { selectedColor = hex },
+                                    .clickable {
+                                        selectedColor = hex
+                                        if (selectedTextClip != null) {
+                                            onUpdateSelected { c, s -> c to s.copy(textColorHex = hex) }
+                                        }
+                                    },
                             )
                         }
                     }
-                    Button(
-                        onClick = {
-                            keyboard?.hide()
-                            focusManager.clearFocus()
-                            onAddText(textInput, selectedColor)
-                            textInput = ""
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("add_text_button"),
-                    ) { Text("Tambah Teks di Playhead", fontWeight = FontWeight.Bold) }
+                    Text("Efek Animasi Teks", style = MaterialTheme.typography.labelMedium, color = DanteCyan)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(TextAnimationKind.entries) { animKind ->
+                            TextAnimationPreviewCard(
+                                kind = animKind,
+                                accentColorHex = selectedColor,
+                                selected = selectedAnim == animKind,
+                                loopPhase = loopPhase,
+                                onClick = {
+                                    selectedAnim = animKind
+                                    if (selectedTextClip != null) {
+                                        onUpdateSelected { c, s -> c to s.copy(textAnimation = animKind) }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    if (selectedTextClip != null && selectedAnim != TextAnimationKind.NONE) {
+                        DanteLabeledSlider(
+                            label = "Durasi Animasi",
+                            valueText = String.format(Locale.US, "%.2fd", studio.textAnimDurationUs / 1_000_000f),
+                            value = (studio.textAnimDurationUs / 1_000_000f).coerceIn(0.2f, 1.5f),
+                            valueRange = 0.2f..1.5f,
+                            onValueChange = { secs ->
+                                onUpdateSelectedLive { c, s -> c to s.copy(textAnimDurationUs = (secs * 1_000_000L).toLong()) }
+                            },
+                        )
+                    }
+                    if (selectedTextClip != null) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    val updatedText = textInput.trim().ifBlank { selectedTextClip.name }
+                                    onUpdateSelected { c, s ->
+                                        c.copy(name = updatedText.take(20)) to s.copy(
+                                            textContent = updatedText,
+                                            textColorHex = selectedColor,
+                                            textAnimation = selectedAnim,
+                                        )
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("apply_text_button"),
+                            ) { Text("Terapkan", fontWeight = FontWeight.Bold) }
+                            OutlinedButton(
+                                onClick = {
+                                    keyboard?.hide()
+                                    focusManager.clearFocus()
+                                    onAddText(textInput, selectedColor, selectedAnim)
+                                    textInput = ""
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("add_text_button"),
+                            ) { Text("+ Teks Baru", color = DanteCyan, fontWeight = FontWeight.Bold) }
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                keyboard?.hide()
+                                focusManager.clearFocus()
+                                onAddText(textInput, selectedColor, selectedAnim)
+                                textInput = ""
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DanteCyan, contentColor = DanteOnCyan),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("add_text_button"),
+                        ) { Text("Tambah Teks di Playhead", fontWeight = FontWeight.Bold) }
+                    }
                 }
 
                 EditorTool.STICKER -> {
@@ -807,19 +887,22 @@ fun EditorToolSheet(
                         Text("Pilih klip atau ketuk ikon transisi di antara 2 klip.", color = DanteMuted)
                     } else {
                         val trStudio = TimelineEngine.parseStudio(targetClip)
-                        Text("Klip: ${targetClip.name}", style = MaterialTheme.typography.labelMedium, color = DanteCyan)
+                        val trLoopPhase = rememberEffectLoopProgress(durationMs = 2200, label = "transition_loop")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Klip: ${targetClip.name}", style = MaterialTheme.typography.labelMedium, color = DanteCyan)
+                            Text("Pratinjau animasi langsung", style = MaterialTheme.typography.labelSmall, color = DanteMuted)
+                        }
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(TransitionKind.entries) { kind ->
-                                FilterChip(
+                                TransitionPreviewCard(
+                                    kind = kind,
                                     selected = trStudio.transitionKind == kind,
+                                    loopPhase = trLoopPhase,
                                     onClick = { onSetTransition(targetClip.id, kind, trStudio.transitionDurationUs) },
-                                    label = { Text(kind.labelId) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = DanteCyan,
-                                        selectedLabelColor = DanteOnCyan,
-                                        containerColor = DanteSurfaceAlt,
-                                        labelColor = DanteText,
-                                    ),
                                 )
                             }
                         }
@@ -1145,16 +1228,10 @@ private fun CaptionPane(
     Text("Gaya Subtitle", style = MaterialTheme.typography.labelMedium, color = DanteMuted)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(CaptionStyle.entries) { st ->
-            FilterChip(
+            CaptionStylePreviewCard(
+                style = st,
                 selected = selectedStyle == st,
                 onClick = { selectedStyle = st },
-                label = { Text(st.label) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = DanteCyan,
-                    selectedLabelColor = DanteOnCyan,
-                    containerColor = DanteSurfaceAlt,
-                    labelColor = DanteText,
-                ),
             )
         }
     }

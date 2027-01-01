@@ -131,8 +131,10 @@ import com.example.data.model.AspectPreset
 import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
 import com.example.data.model.StudioParams
+import com.example.data.model.TextAnimationKind
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
+import com.example.data.model.evaluateTextAnimation
 import com.example.data.model.safeParseColorInt
 import com.example.domain.TimelineEngine
 import com.example.engine.AudioPreviewSpec
@@ -737,9 +739,27 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                             var dragDeltaY by remember { mutableFloatStateOf(0f) }
                             val xPx = (ts.posX * canvasW + dragDeltaX).roundToInt()
                             val yPx = (ts.posY * canvasH + dragDeltaY).roundToInt()
+                            val localUs = (state.playheadUs - textClip.startUs).coerceIn(0L, textClip.durationUs)
+                            val textAnim = evaluateTextAnimation(
+                                kind = ts.textAnimation,
+                                localUs = localUs,
+                                clipDurationUs = textClip.durationUs,
+                                animDurationUs = ts.textAnimDurationUs,
+                            )
+                            val txtScale = TimelineEngine.evaluateKeyframeProperty(state.keyframes, textClip.id, "scale", localUs, 1f) * textAnim.scale
+                            val txtRot = TimelineEngine.evaluateKeyframeProperty(state.keyframes, textClip.id, "rotation", localUs, ts.rotation) + textAnim.rotationDeg
+                            val txtAlpha = (TimelineEngine.evaluateKeyframeProperty(state.keyframes, textClip.id, "opacity", localUs, textClip.opacity) * textAnim.alpha).coerceIn(0f, 1f)
                             Box(
                                 modifier = Modifier
                                     .offset { IntOffset(xPx - 80, yPx - 28) }
+                                    .graphicsLayer {
+                                        scaleX = txtScale
+                                        scaleY = txtScale
+                                        translationX = textAnim.offsetXFraction * canvasW
+                                        translationY = textAnim.offsetYFraction * canvasH
+                                        rotationZ = txtRot
+                                        alpha = txtAlpha
+                                    }
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(Color(safeParseColorInt(ts.textBgHex, 0x880A0A0D.toInt())))
                                     .border(
@@ -769,7 +789,13 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     .clickable { viewModel.selectClip(textClip.id) }
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                val labelText = ts.textContent ?: textClip.name
+                                val fullText = ts.textContent ?: textClip.name
+                                val labelText = if (ts.textAnimation == TextAnimationKind.TYPEWRITER) {
+                                    val count = (fullText.length * textAnim.visibleCharFraction).roundToInt().coerceIn(1, fullText.length.coerceAtLeast(1))
+                                    fullText.take(count)
+                                } else {
+                                    fullText
+                                }
                                 val labelSize = (ts.textSizeSp * 0.65f).sp
                                 if (!ts.textOutlineHex.isNullOrBlank()) {
                                     Text(
@@ -789,6 +815,17 @@ fun EditorWorkspace(viewModel: DanteViewModel) {
                                     fontWeight = FontWeight.Bold,
                                     softWrap = true,
                                     maxLines = 4,
+                                    style = if (textAnim.glowStrength > 0.05f) {
+                                        TextStyle(
+                                            shadow = androidx.compose.ui.graphics.Shadow(
+                                                color = DanteCyan.copy(alpha = textAnim.glowStrength.coerceIn(0f, 1f)),
+                                                offset = androidx.compose.ui.geometry.Offset.Zero,
+                                                blurRadius = 22f * textAnim.glowStrength,
+                                            ),
+                                        )
+                                    } else {
+                                        TextStyle.Default
+                                    },
                                 )
                             }
                         }

@@ -60,8 +60,10 @@ import com.example.data.model.ExportSpeedMode
 import com.example.data.model.ExportVideoCodec
 import com.example.data.model.MediaKind
 import com.example.data.model.StudioParams
+import com.example.data.model.TextAnimationKind
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
+import com.example.data.model.evaluateTextAnimation
 import com.example.data.model.safeParseColorInt
 import com.example.domain.TimelineEngine
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1098,16 +1100,27 @@ object DanteExportEngine {
                     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
                         if (presentationTimeUs !in startUs..endUs) return hidden
                         val localUs = (presentationTimeUs - startUs).coerceIn(0L, clip.durationUs)
-                        val px = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posX", localUs, studio.posX)
-                        val py = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posY", localUs, studio.posY)
-                        val sc = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "scale", localUs, 1f)
-                        val rot = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "rotation", localUs, studio.rotation)
-                        val op = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "opacity", localUs, clip.opacity)
+                        val anim = evaluateTextAnimation(
+                            kind = studio.textAnimation,
+                            localUs = localUs,
+                            clipDurationUs = clip.durationUs,
+                            animDurationUs = studio.textAnimDurationUs,
+                        )
+                        val px = (TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posX", localUs, studio.posX) + anim.offsetXFraction).coerceIn(-0.4f, 1.4f)
+                        val py = (TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "posY", localUs, studio.posY) + anim.offsetYFraction).coerceIn(-0.4f, 1.4f)
+                        val sc = (TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "scale", localUs, 1f) * anim.scale).coerceIn(0.2f, 4f)
+                        val typeRevealScaleX = if (studio.textAnimation == TextAnimationKind.TYPEWRITER) {
+                            (anim.visibleCharFraction).coerceIn(0.12f, 1f)
+                        } else {
+                            1f
+                        }
+                        val rot = TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "rotation", localUs, studio.rotation) + anim.rotationDeg
+                        val op = (TimelineEngine.evaluateKeyframeProperty(spec.keyframes, clip.id, "opacity", localUs, clip.opacity) * anim.alpha).coerceIn(0f, 1f)
                         return OverlaySettings.Builder()
                             .setBackgroundFrameAnchor(px * 2f - 1f, 1f - py * 2f)
-                            .setScale(sc.coerceIn(0.2f, 4f), sc.coerceIn(0.2f, 4f))
+                            .setScale((sc * typeRevealScaleX).coerceIn(0.12f, 4f), sc)
                             .setRotationDegrees(rot)
-                            .setAlphaScale(op.coerceIn(0f, 1f))
+                            .setAlphaScale(op)
                             .build()
                     }
                 }

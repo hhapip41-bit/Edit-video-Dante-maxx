@@ -164,6 +164,8 @@ data class StudioParams(
     val textSizeSp: Float = 24f,
     val textBgHex: String? = "#880A0A0D",
     val textOutlineHex: String? = null,
+    val textAnimation: TextAnimationKind = TextAnimationKind.NONE,
+    val textAnimDurationUs: Long = 550_000L,
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("filter", filter.name)
@@ -200,6 +202,8 @@ data class StudioParams(
         put("textSizeSp", textSizeSp.toDouble())
         if (textBgHex != null) put("textBgHex", textBgHex)
         if (textOutlineHex != null) put("textOutlineHex", textOutlineHex)
+        put("textAnimation", textAnimation.name)
+        put("textAnimDurationUs", textAnimDurationUs)
     }.toString()
 
     companion object {
@@ -254,8 +258,127 @@ data class StudioParams(
                     textSizeSp = obj.optDouble("textSizeSp", 24.0).toFloat().coerceIn(12f, 64f),
                     textBgHex = obj.optString("textBgHex").takeIf { it.isNotBlank() },
                     textOutlineHex = obj.optString("textOutlineHex").takeIf { it.isNotBlank() },
+                    textAnimation = TextAnimationKind.fromName(obj.optString("textAnimation", "NONE")),
+                    textAnimDurationUs = obj.optLong("textAnimDurationUs", 550_000L).coerceIn(200_000L, 1_500_000L),
                 )
             }.getOrDefault(StudioParams())
+        }
+    }
+}
+
+enum class TextAnimationKind(val labelId: String) {
+    NONE("Statis"),
+    FADE("Pudar"),
+    POP_IN("Pop Memantul"),
+    SLIDE_UP("Naik Halus"),
+    SLIDE_LEFT("Geser Kiri"),
+    TYPEWRITER("Mesin Tik"),
+    PULSE("Denyut"),
+    WAVE("Melayang"),
+    NEON_GLOW("Kilau Neon"),
+    SHAKE("Guncang");
+
+    companion object {
+        fun fromName(raw: String): TextAnimationKind =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NONE
+    }
+}
+
+data class TextAnimState(
+    val alpha: Float = 1f,
+    val scale: Float = 1f,
+    val offsetXFraction: Float = 0f,
+    val offsetYFraction: Float = 0f,
+    val rotationDeg: Float = 0f,
+    val visibleCharFraction: Float = 1f,
+    val glowStrength: Float = 0f,
+)
+
+fun evaluateTextAnimation(
+    kind: TextAnimationKind,
+    localUs: Long,
+    clipDurationUs: Long,
+    animDurationUs: Long = 550_000L,
+): TextAnimState {
+    if (kind == TextAnimationKind.NONE) return TextAnimState()
+    val safeClipDur = clipDurationUs.coerceAtLeast(300_000L)
+    val safeAnimDur = animDurationUs.coerceIn(200_000L, (safeClipDur / 2L).coerceAtLeast(200_000L))
+    val enterT = (localUs.toFloat() / safeAnimDur.toFloat()).coerceIn(0f, 1f)
+    val invEnter = 1f - enterT
+    val easeOut = 1f - invEnter * invEnter * invEnter
+    val exitWindow = (safeAnimDur * 0.65f).toLong().coerceAtLeast(150_000L)
+    val exitAlpha = if (localUs > safeClipDur - exitWindow) {
+        ((safeClipDur - localUs).toFloat() / exitWindow.toFloat()).coerceIn(0f, 1f)
+    } else {
+        1f
+    }
+    val timeSec = localUs / 1_000_000f
+
+    return when (kind) {
+        TextAnimationKind.NONE -> TextAnimState()
+        TextAnimationKind.FADE -> TextAnimState(
+            alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+        )
+        TextAnimationKind.POP_IN -> {
+            // Back-out overshoot bounce for lively social-media pop feel
+            val c1 = 1.70158f
+            val c3 = c1 + 1f
+            val p = enterT - 1f
+            val backOut = (1f + c3 * p * p * p + c1 * p * p).coerceIn(0f, 1.3f)
+            TextAnimState(
+                alpha = (enterT * 3f).coerceIn(0f, 1f) * exitAlpha,
+                scale = (0.35f + 0.65f * backOut).coerceIn(0.35f, 1.28f),
+            )
+        }
+        TextAnimationKind.SLIDE_UP -> TextAnimState(
+            alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+            offsetYFraction = (1f - easeOut) * 0.14f,
+        )
+        TextAnimationKind.SLIDE_LEFT -> TextAnimState(
+            alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+            offsetXFraction = (1f - easeOut) * 0.20f,
+        )
+        TextAnimationKind.TYPEWRITER -> {
+            val typeDur = (safeClipDur * 0.55f).coerceIn(500_000f, 2_200_000f)
+            val charProg = (localUs.toFloat() / typeDur).coerceIn(0.05f, 1f)
+            TextAnimState(
+                alpha = exitAlpha,
+                visibleCharFraction = charProg,
+            )
+        }
+        TextAnimationKind.PULSE -> {
+            val beat = kotlin.math.sin(timeSec * Math.PI.toFloat() * 2.6f)
+            TextAnimState(
+                alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+                scale = 1f + beat * 0.085f,
+            )
+        }
+        TextAnimationKind.WAVE -> {
+            val bob = kotlin.math.sin(timeSec * Math.PI.toFloat() * 1.9f)
+            val tilt = kotlin.math.cos(timeSec * Math.PI.toFloat() * 1.2f)
+            TextAnimState(
+                alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+                offsetYFraction = bob * 0.024f,
+                rotationDeg = tilt * 3.5f,
+            )
+        }
+        TextAnimationKind.NEON_GLOW -> {
+            val glow = 0.45f + 0.55f * (0.5f + 0.5f * kotlin.math.sin(timeSec * Math.PI.toFloat() * 3.2f))
+            TextAnimState(
+                alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+                scale = 0.96f + 0.04f * glow,
+                glowStrength = glow,
+            )
+        }
+        TextAnimationKind.SHAKE -> {
+            val decay = (1f - (localUs.toFloat() / (safeClipDur.toFloat() * 0.6f))).coerceIn(0.18f, 1f)
+            val jx = kotlin.math.sin(timeSec * 38f) * 0.018f * decay
+            val jr = kotlin.math.cos(timeSec * 31f) * 4.5f * decay
+            TextAnimState(
+                alpha = (easeOut * exitAlpha).coerceIn(0f, 1f),
+                offsetXFraction = jx,
+                rotationDeg = jr,
+            )
         }
     }
 }

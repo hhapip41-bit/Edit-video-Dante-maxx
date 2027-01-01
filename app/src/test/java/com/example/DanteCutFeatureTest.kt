@@ -416,4 +416,40 @@ class DanteCutFeatureTest {
         }
         bmp.recycle()
     }
+
+    @Test
+    fun `text animation json roundtrip and motion evaluation work for all presets`() {
+        com.example.data.model.TextAnimationKind.entries.forEach { kind ->
+            val studio = com.example.data.model.StudioParams(
+                textContent = "Dante Cut",
+                textColorHex = "#06B6D4",
+                textAnimation = kind,
+                textAnimDurationUs = 600_000L,
+            )
+            val parsed = com.example.data.model.StudioParams.fromJsonSafe(studio.toJsonString())
+            assertEquals(kind, parsed.textAnimation)
+            assertEquals(600_000L, parsed.textAnimDurationUs)
+
+            val early = com.example.data.model.evaluateTextAnimation(kind, 120_000L, 3_000_000L, 600_000L)
+            val mid = com.example.data.model.evaluateTextAnimation(kind, 1_500_000L, 3_000_000L, 600_000L)
+            assertTrue(early.alpha in 0f..1f)
+            assertTrue(mid.alpha in 0f..1f)
+            assertTrue(early.scale > 0f && mid.scale > 0f)
+            assertTrue(early.visibleCharFraction in 0f..1f)
+        }
+        val slideUpEarly = com.example.data.model.evaluateTextAnimation(
+            com.example.data.model.TextAnimationKind.SLIDE_UP,
+            50_000L,
+            3_000_000L,
+            600_000L,
+        )
+        assertTrue(slideUpEarly.offsetYFraction > 0f)
+        val typeEarly = com.example.data.model.evaluateTextAnimation(
+            com.example.data.model.TextAnimationKind.TYPEWRITER,
+            100_000L,
+            3_000_000L,
+            600_000L,
+        )
+        assertTrue(typeEarly.visibleCharFraction < 0.5f)
+    }
 }

@@ -27,6 +27,7 @@ import com.example.data.model.MediaKind
 import com.example.data.model.StickerItem
 import com.example.data.model.StudioParams
 import com.example.data.model.TemplatePreset
+import com.example.data.model.TextAnimationKind
 import com.example.data.model.TrackKind
 import com.example.data.model.TransitionKind
 import com.example.data.repo.DanteRepository
@@ -550,7 +551,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setZoom(zoomPxPerSec: Float) {
-        _editor.update { it.copy(zoomPxPerSec = zoomPxPerSec.coerceIn(28f, 180f)) }
+        _editor.update { it.copy(zoomPxPerSec = zoomPxPerSec.coerceIn(16f, 320f)) }
     }
 
     fun setActiveTool(tool: EditorTool?, transitionClipId: String? = null) {
@@ -830,7 +831,11 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addTextOverlay(text: String, colorHex: String = "#FFFFFF") {
+    fun addTextOverlay(
+        text: String,
+        colorHex: String = "#FFFFFF",
+        textAnimation: TextAnimationKind = TextAnimationKind.NONE,
+    ) {
         val proj = _editor.value.project ?: return
         val content = text.trim().take(200).ifBlank { "Teks Baru" }
         val safeHex = if (colorHex.startsWith("#")) colorHex else "#$colorHex"
@@ -852,6 +857,7 @@ class DanteViewModel(application: Application) : AndroidViewModel(application) {
                     textColorHex = safeHex,
                     posX = 0.5f,
                     posY = 0.3f,
+                    textAnimation = textAnimation,
                 ).toJsonString(),
             )
             state.copy(tracks = tracks, clips = state.clips + newClip, selectedClipId = newClip.id)
